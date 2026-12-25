@@ -1,0 +1,10 @@
+// Settings for a dense four-layer board with a solid ground plane on In1.Cu.
+.{
+    .grid_mm = 0.1,
+    .via_cost = 5,
+    .attempts = 4,
+    .threads = 4,
+    .layers = .{
+        .{ .name = "In1.Cu", .route = false },
+    },
+}

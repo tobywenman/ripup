@@ -1,0 +1,83 @@
+//! Writes boards. Everything except tracks and vias is copied byte for byte.
+const std = @import("std");
+const sexpr = @import("sexpr.zig");
+const Board = @import("Board.zig");
+const Space = @import("Space.zig");
+const Router = @import("Router.zig");
+const Point = @import("geom.zig").Point;
+const Writer = std.Io.Writer;
+
+/// Copies a board without its tracks and vias. Locked ones stay.
+pub fn strip(w: *Writer, source: []const u8, root: sexpr.Node) !usize {
+    var pos: usize = 0;
+    var removed: usize = 0;
+    for (root.items) |n| {
+        if (!n.is("segment") and !n.is("arc") and !n.is("via")) continue;
+        if (n.childIs("locked", "yes")) continue;
+        // Take the rest of the line with it.
+        var from = n.start;
+        while (from > pos and (source[from - 1] == '\t' or source[from - 1] == ' ')) from -= 1;
+        if (from > pos and source[from - 1] == '\n') from -= 1;
+        try w.writeAll(source[pos..from]);
+        pos = n.end;
+        removed += 1;
+    }
+    try w.writeAll(source[pos..]);
+    return removed;
+}
+
+/// Copies the board and adds the routed tracks and vias at the end.
+pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link) !void {
+    const b = s.board;
+    const end = b.root.end - 1;
+    var ids: std.Random.DefaultPrng = .init(std.hash.Wyhash.hash(0, b.source));
+    try w.writeAll(std.mem.trimEnd(u8, b.source[0..end], " \t\r\n"));
+    try w.writeByte('\n');
+    for (links, 0..) |net_links, net| {
+        const name = b.nets[net].name;
+        for (net_links) |link| {
+            const nodes = link.nodes;
+            for ([_]u32{ nodes[0], nodes[nodes.len - 1] }) |node| if (s.stubs.get(node)) |to|
+                try segment(w, s.point(node), to, s.width(@intCast(net), .narrow), b.layers[node / s.area].name, name, ids.random());
+            var i: usize = 0;
+            while (i + 1 < nodes.len) {
+                const p = s.point(nodes[i]);
+                if (nodes[i] % s.area == nodes[i + 1] % s.area) {
+                    const v = s.viaKind(@intCast(net), link.size[i + 1]);
+                    try w.print("\t(via\n\t\t(at {d} {d})\n\t\t(size {d})\n\t\t(drill {d})\n\t\t(layers ", .{ mm(p.x), mm(p.y), mm(2 * v.r), mm(2 * v.drill_r) });
+                    try sexpr.quote(w, b.layers[0].name);
+                    try w.writeByte(' ');
+                    try sexpr.quote(w, b.layers[b.layers.len - 1].name);
+                    try w.writeAll(")\n");
+                    try tail(w, name, ids.random());
+                    i += 1;
+                    continue;
+                }
+                const j = link.runEnd(i, s.area);
+                try segment(w, p, s.point(nodes[j]), s.width(@intCast(net), link.size[j]), b.layers[nodes[i] / s.area].name, name, ids.random());
+                i = j;
+            }
+        }
+    }
+    try w.writeAll(b.source[end..]);
+}
+
+fn segment(w: *Writer, a: Point, b: Point, width: f64, layer: []const u8, net: []const u8, random: std.Random) !void {
+    try w.print("\t(segment\n\t\t(start {d} {d})\n\t\t(end {d} {d})\n\t\t(width {d})\n\t\t(layer ", .{ mm(a.x), mm(a.y), mm(b.x), mm(b.y), mm(width) });
+    try sexpr.quote(w, layer);
+    try w.writeAll(")\n");
+    try tail(w, net, random);
+}
+fn tail(w: *Writer, net: []const u8, random: std.Random) !void {
+    var id: [16]u8 = undefined;
+    random.bytes(&id);
+    id[6] = id[6] & 0x0f | 0x40; // UUID version 4
+    id[8] = id[8] & 0x3f | 0x80;
+    try w.writeAll("\t\t(net ");
+    try sexpr.quote(w, net);
+    try w.print(")\n\t\t(uuid \"{x}-{x}-{x}-{x}-{x}\")\n\t)\n", .{ id[0..4], id[4..6], id[6..8], id[8..10], id[10..16] });
+}
+/// Rounds to KiCad's own unit, one nanometre.
+fn mm(v: f64) f64 {
+    return @round(v * 1e6) / 1e6;
+}

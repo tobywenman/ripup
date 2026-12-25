@@ -1,0 +1,8 @@
+.{
+    .name = .ripup,
+    .version = "0.1.0",
+    .fingerprint = 0x55a268e4c5c0233c,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "config", "testdata", "LICENSE", "README.md" },
+}

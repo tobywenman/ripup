@@ -1,0 +1,12 @@
+// Router settings for a two-layer board with GND poured on both sides.
+// Every field is optional: see src/Config.zig for the meaning and default of each.
+.{
+    .grid_mm = 0.1,
+    .via_cost = 8,
+    // More attempts than this gave no better result on this kind of board.
+    .attempts = 4,
+    .layers = .{
+        // Tracks on the back cut up the ground pour, so they cost more.
+        .{ .name = "B.Cu", .cost = 1.6 },
+    },
+}

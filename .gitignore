@@ -1,0 +1,5 @@
+.zig-cache/
+zig-out/
+bench/work/
+__pycache__/
+*.kicad_prl
