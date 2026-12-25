@@ -4,6 +4,7 @@ const std = @import("std");
 const geom = @import("geom.zig");
 const Board = @import("Board.zig");
 const Config = @import("Config.zig");
+const pages = @import("pages.zig");
 const Point = geom.Point;
 const Shape = geom.Shape;
 const Space = @This();
@@ -19,6 +20,10 @@ pub const Kind = struct {
     r: f64,
     clearance: f64,
     drill_r: f64 = 0,
+    /// Layers this copper can be on. Nothing is recorded for the others.
+    layers: Board.LayerSet,
+    /// Both tracks of a differential pair and the gap between them, as one wide track.
+    pair: bool = false,
 };
 /// The net's copper areas. `cells` and `terminal` are per node; `terminal` is the index
 /// of the net's terminal there plus one, or 0.
@@ -54,16 +59,58 @@ via_kind: []const usize,
 neck_kind: []const usize,
 /// Smallest via. The same as `via_kind` if that is no bigger.
 small_kind: []const usize,
+/// The other net of a differential pair, or 0.
+mate: []const u16,
+/// For classes with a pair: both tracks as one, and one of them.
+pair_kind: []const usize,
+lead_kind: []const usize,
+/// How far from its pads a net may be narrowed, per net class.
+narrow_within: []const f64,
 pours: []const Pour,
 terminals: []const []const Terminal,
+/// Boxes around each net's pads.
+pads: []const []const geom.Box,
 stubs: std.AutoHashMapUnmanaged(u32, Point),
 
-/// With `only`, all other nets are left as they are.
+/// With `only`, all other nets are left as they are, and the grid covers just the part of
+/// the board around those nets.
 pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config, only: ?[]const u16) !Space {
+    const shifts = try gridShifts(arena, board.items, config.grid_mm);
+    var best: struct { shift: Point, trapped: usize } = .{ .shift = shifts[0], .trapped = std.math.maxInt(usize) };
+    if (shifts.len > 1) for (shifts) |shift| {
+        var temp: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer temp.deinit();
+        var s = try build(temp.allocator(), board, config, only, shift, true);
+        defer s.deinit();
+        const trapped = try s.countTrapped(temp.allocator());
+        if (trapped < best.trapped) best = .{ .shift = shift, .trapped = trapped };
+    };
+    return build(arena, board, config, only, best.shift, false);
+}
+
+pub fn deinit(s: *Space) void {
+    for (s.own) |o| pages.free(u16, o);
+    for (s.pours) |p| {
+        pages.free(Cell, p.cells);
+        pages.free(u16, p.terminal);
+    }
+}
+
+/// How far beyond its own pads a net in `only` may wander.
+const margin_mm = 8;
+
+/// A `trial` has only what `countTrapped` needs, and leaves out the nets with a pour.
+fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, only: ?[]const u16, shift: Point, trial: bool) !Space {
     const g = config.grid_mm;
     var box: geom.Box = .{};
     for (board.edges) |e| for (e.pts) |p| box.include(p, 0);
-    const shift = finePitchShift(board.items, g);
+    if (only) |nets| {
+        var part: geom.Box = .{};
+        for (board.items) |i| if (std.mem.indexOfScalar(u16, nets, i.net) != null) {
+            for (i.shapes) |shape| for (shape.pts) |p| part.include(p, shape.r + margin_mm);
+        };
+        box = .{ .x0 = @max(box.x0, part.x0), .y0 = @max(box.y0, part.y0), .x1 = @min(box.x1, part.x1), .y1 = @min(box.y1, part.y1) };
+    }
     const origin: Point = .{ .x = (@floor(box.x0 / g) - 2) * g + shift.x, .y = (@floor(box.y0 / g) - 2) * g + shift.y };
     const w: u32 = @intFromFloat(@ceil((box.x1 - origin.x) / g) + 3);
     const h: u32 = @intFromFloat(@ceil((box.y1 - origin.y) / g) + 3);
@@ -86,6 +133,13 @@ pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config
         } else return error.UnknownLayer;
     }
 
+    var all: Board.LayerSet = .empty;
+    var tracks: Board.LayerSet = .empty;
+    for (routable, 0..) |route, l| {
+        all.set(l);
+        if (route) tracks.set(l);
+    }
+
     const skip = try arena.alloc(bool, board.nets.len);
     // Classes that no routed net uses need no grid of their own, which saves memory.
     const used = try arena.alloc(bool, board.rules.classes.len);
@@ -95,10 +149,33 @@ pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config
         for (config.skip_nets) |name| if (std.mem.eql(u8, name, net.name)) {
             sk.* = true;
         };
+        if (trial) for (board.zones) |z| if (z.net == i) {
+            sk.* = true;
+        };
         if (!sk.*) used[net.class] = true;
     }
 
+    const mate = try arena.alloc(u16, board.nets.len);
+    @memset(mate, 0);
+    const paired = try arena.alloc(bool, board.rules.classes.len);
+    @memset(paired, false);
+    if (!trial) try findPairs(arena, board, config, skip, mate);
+    for (mate, board.nets) |m, net| if (m != 0) {
+        paired[net.class] = true;
+    };
+    const narrow_within = try arena.alloc(f64, board.rules.classes.len);
+    @memset(narrow_within, std.math.inf(f64));
+    for (config.classes) |c| {
+        for (board.rules.classes, narrow_within) |k, *n| {
+            if (!std.mem.eql(u8, k.name, c.name)) continue;
+            n.* = c.narrow_within_mm;
+            break;
+        } else return error.UnknownNetClass;
+    }
+
     var kinds: std.ArrayList(Kind) = .empty;
+    const pair_kind = try arena.alloc(usize, board.rules.classes.len);
+    const lead_kind = try arena.alloc(usize, board.rules.classes.len);
     const track_kind = try arena.alloc(usize, board.rules.classes.len);
     const via_kind = try arena.alloc(usize, board.rules.classes.len);
     const neck_kind = try arena.alloc(usize, board.rules.classes.len);
@@ -108,35 +185,46 @@ pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config
     for (board.rules.classes, used, track_kind, mid_kind, via_kind, neck_kind, small_kind) |c, u, *t, *mid, *v, *n, *m| {
         for ([_]*usize{ t, mid, v, n, m }) |k| k.* = 0;
         if (!u) continue;
-        t.* = try kindIndex(arena, &kinds, .{ .what = .track, .r = c.track / 2, .clearance = c.clearance });
-        v.* = try kindIndex(arena, &kinds, .{ .what = .via, .r = c.via / 2, .clearance = c.clearance, .drill_r = c.drill / 2 });
-        n.* = try kindIndex(arena, &kinds, .{ .what = .track, .r = @min(neck, c.track) / 2, .clearance = c.clearance });
-        mid.* = if (0.6 * c.track > 1.2 * neck) try kindIndex(arena, &kinds, .{ .what = .track, .r = 0.3 * c.track, .clearance = c.clearance }) else t.*;
         const small = config.small_vias and board.rules.min_via < c.via and board.rules.min_drill <= c.drill;
-        m.* = if (small) try kindIndex(arena, &kinds, .{ .what = .via, .r = board.rules.min_via / 2, .clearance = c.clearance, .drill_r = board.rules.min_drill / 2 }) else v.*;
+        // In a trial everything is as small as it gets.
+        if (trial) {
+            n.* = try kindIndex(arena, &kinds, .{ .what = .track, .layers = tracks, .r = @min(neck, c.track) / 2, .clearance = c.clearance });
+            m.* = try kindIndex(arena, &kinds, .{ .what = .via, .layers = all, .r = (if (small) board.rules.min_via else c.via) / 2, .clearance = c.clearance, .drill_r = (if (small) board.rules.min_drill else c.drill) / 2 });
+            continue;
+        }
+        t.* = try kindIndex(arena, &kinds, .{ .what = .track, .layers = tracks, .r = c.track / 2, .clearance = c.clearance });
+        v.* = try kindIndex(arena, &kinds, .{ .what = .via, .layers = all, .r = c.via / 2, .clearance = c.clearance, .drill_r = c.drill / 2 });
+        n.* = try kindIndex(arena, &kinds, .{ .what = .track, .layers = tracks, .r = @min(neck, c.track) / 2, .clearance = c.clearance });
+        mid.* = if (0.6 * c.track > 1.2 * neck) try kindIndex(arena, &kinds, .{ .what = .track, .layers = tracks, .r = 0.3 * c.track, .clearance = c.clearance }) else t.*;
+        m.* = if (small) try kindIndex(arena, &kinds, .{ .what = .via, .layers = all, .r = board.rules.min_via / 2, .clearance = c.clearance, .drill_r = board.rules.min_drill / 2 }) else v.*;
+    }
+    for (board.rules.classes, paired, pair_kind, lead_kind) |c, yes, *p, *l| {
+        p.* = 0;
+        l.* = 0;
+        if (!yes) continue;
+        // The outer track sticks out a little where the pair bends by 45 degrees.
+        const half = (c.pair_width + c.pair_gap) / 2 / @cos(std.math.pi / 8.0) + c.pair_width / 2;
+        p.* = try kindIndex(arena, &kinds, .{ .what = .track, .layers = tracks, .r = half, .clearance = c.clearance, .pair = true });
+        l.* = try kindIndex(arena, &kinds, .{ .what = .track, .layers = tracks, .r = c.pair_width / 2, .clearance = c.clearance });
     }
     var pours: std.ArrayList(Pour) = .empty;
     for (1..board.nets.len) |net| {
         if (skip[net]) continue;
-        var k: Kind = .{ .what = .pour, .r = 0, .clearance = 0 };
+        var k: Kind = .{ .what = .pour, .layers = .empty, .r = 0, .clearance = 0 };
         for (board.zones) |z| if (z.net == net) {
+            k.layers = k.layers.unionWith(z.layers);
             // KiCad draws round corners as short straight lines, which loses a little width.
             k.r = @max(k.r, z.min_thickness / 2 + 0.01);
             k.clearance = @max(k.clearance, z.clearance, board.classOf(z.net).clearance);
         };
         if (k.r == 0) continue;
-        const cells = try arena.alloc(Cell, w * h * layers);
-        @memset(cells, .none);
-        const terminal = try arena.alloc(u16, cells.len);
-        @memset(terminal, 0);
+        const cells = try pages.zeroed(Cell, w * h * layers);
+        const terminal = try pages.zeroed(u16, cells.len);
         try pours.append(arena, .{ .net = @intCast(net), .kind = try kindIndex(arena, &kinds, k), .cells = cells, .terminal = terminal });
     }
 
     const own = try arena.alloc([]u16, kinds.items.len);
-    for (own, kinds.items) |*o, k| {
-        o.* = try arena.alloc(u16, if (k.what == .via) w * h else w * h * layers);
-        @memset(o.*, 0);
-    }
+    for (own, kinds.items) |*o, k| o.* = try pages.zeroed(u16, if (k.what == .via) w * h else w * h * layers);
     var s: Space = .{
         .board = board,
         .config = config,
@@ -155,8 +243,13 @@ pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config
         .neck_kind = neck_kind,
         .mid_kind = mid_kind,
         .small_kind = small_kind,
+        .mate = mate,
+        .pair_kind = pair_kind,
+        .lead_kind = lead_kind,
+        .narrow_within = narrow_within,
         .pours = pours.items,
         .terminals = &.{},
+        .pads = &.{},
         .stubs = .empty,
     };
     try s.markOutside(arena);
@@ -166,25 +259,123 @@ pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config
     return s;
 }
 
-/// How far to move the grid so that its lines run through the middle of as many
-/// fine-pitch pads as possible. Between such pads a few hundredths of a mm decide
-/// whether a track or via fits.
-fn finePitchShift(items: []const Board.Item, g: f64) Point {
-    const steps = 20;
-    var votes: [2][steps]u32 = @splat(@splat(0));
+/// Ways to move the grid that are worth a try. Two things need it in the right place:
+/// - Fine-pitch pads want a grid line through their middle. Between such pads a few
+///   hundredths of a mm decide whether a track or via fits.
+/// - Ball grids want one halfway between the balls, the only place where a via fits.
+fn gridShifts(arena: std.mem.Allocator, items: []const Board.Item, g: f64) ![]const Point {
+    var pads: Votes = .{ .g = g };
+    var gaps: Votes = .{ .g = g };
     for (items) |i| {
-        if (i.kind != .pad or i.hole != null or @min(i.size.x, i.size.y) > 0.35) continue;
+        if (i.kind != .pad or i.hole != null) continue;
+        if (@abs(i.size.x - i.size.y) < 1e-6) {
+            if (ballPitch(items, i)) |pitch| {
+                gaps.add(0, i.pos.x + pitch / 2);
+                gaps.add(1, i.pos.y + pitch / 2);
+            }
+        }
+        if (@min(i.size.x, i.size.y) > 0.35) continue;
         // Only the position across the pad matters, and only if it isn't at an angle.
         const across: Point = if (i.size.x < i.size.y) .{ .x = 1, .y = 0 } else .{ .x = 0, .y = 1 };
         const dir = across.rotate(i.angle);
-        const axis: usize = if (@abs(dir.x) > 0.999) 0 else if (@abs(dir.y) > 0.999) 1 else continue;
-        const v = if (axis == 0) i.pos.x else i.pos.y;
-        const part = @round((v / g - @floor(v / g)) * steps);
-        votes[axis][@as(usize, @intFromFloat(part)) % steps] += 1;
+        if (@abs(dir.x) > 0.999) pads.add(0, i.pos.x) else if (@abs(dir.y) > 0.999) pads.add(1, i.pos.y);
     }
-    var out: [2]f64 = undefined;
-    for (votes, &out) |v, *o| o.* = @as(f64, @floatFromInt(std.mem.indexOfMax(u32, &v))) * g / steps;
-    return .{ .x = out[0], .y = out[1] };
+    var out: std.ArrayList(Point) = .empty;
+    for ([_]Votes{ pads, gaps }) |x| for ([_]Votes{ pads, gaps }) |y| {
+        const p: Point = .{ .x = x.winner(0), .y = y.winner(1) };
+        for (out.items) |o| {
+            if (o.sub(p).len() < 1e-6) break;
+        } else try out.append(arena, p);
+    };
+    return out.items;
+}
+const Votes = struct {
+    const steps = 20;
+    g: f64,
+    count: [2][steps]u32 = @splat(@splat(0)),
+
+    fn add(v: *Votes, axis: usize, at_mm: f64) void {
+        const part = @round((at_mm / v.g - @floor(at_mm / v.g)) * steps);
+        v.count[axis][@as(usize, @intFromFloat(part)) % steps] += 1;
+    }
+    fn winner(v: Votes, axis: usize) f64 {
+        const i = std.mem.indexOfMax(u32, &v.count[axis]);
+        return @as(f64, @floatFromInt(i)) * v.g / steps;
+    }
+};
+/// Distance to the next ball if this pad is part of a ball grid: one with the same pad
+/// at the same distance in both directions.
+fn ballPitch(items: []const Board.Item, ball: Board.Item) ?f64 {
+    var next: [2]f64 = @splat(1.5);
+    for (items) |o| {
+        if (o.kind != .pad or o.hole != null or @abs(o.size.x - ball.size.x) > 1e-6 or @abs(o.size.y - ball.size.y) > 1e-6) continue;
+        const d = o.pos.sub(ball.pos);
+        if (@abs(d.y) < 1e-3 and @abs(d.x) > 1e-3) next[0] = @min(next[0], @abs(d.x));
+        if (@abs(d.x) < 1e-3 and @abs(d.y) > 1e-3) next[1] = @min(next[1], @abs(d.y));
+    }
+    return if (next[0] < 1.5 and @abs(next[0] - next[1]) < 1e-3) next[0] else null;
+}
+
+/// How far a track must get from its pad to count as out in the open.
+const escape_mm = 5;
+
+/// Counts the pads that nothing can be connected to on this grid, even on an empty board.
+fn countTrapped(s: Space, arena: std.mem.Allocator) !usize {
+    var count: usize = 0;
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var todo: std.ArrayList(u32) = .empty;
+    for (s.terminals, 0..) |terms, net| {
+        if (terms.len < 2) continue;
+        for (terms, 0..) |_, i| if (try s.isTrapped(arena, @intCast(net), i, &seen, &todo)) {
+            count += 1;
+        };
+    }
+    return count;
+}
+fn isTrapped(s: Space, arena: std.mem.Allocator, net: u16, term: usize, seen: *std.AutoHashMapUnmanaged(u32, void), todo: *std.ArrayList(u32)) !bool {
+    const class = s.board.nets[net].class;
+    const track = s.own[s.trackKind(net, .narrow)];
+    const vias = s.own[s.small_kind[class]];
+    const terms = s.terminals[net];
+    const home = s.point(terms[term].nodes[0]);
+    seen.clearRetainingCapacity();
+    todo.clearRetainingCapacity();
+    // Other pads of the net this close are as good as open space.
+    var goals: std.ArrayList(u32) = .empty;
+    for (terms, 0..) |t, i| if (i != term and s.point(t.nodes[0]).sub(home).len() < 2 * escape_mm) try goals.appendSlice(arena, t.nodes);
+    for (terms[term].nodes) |n| if (s.routable[n / s.area] and (track[n] == 0 or track[n] == net)) try todo.append(arena, n);
+    // The latest node goes first, so a pad in the open is done after a few steps.
+    while (todo.pop()) |n| {
+        if ((try seen.getOrPut(arena, n)).found_existing) continue;
+        if (s.point(n).sub(home).len() > escape_mm or std.mem.indexOfScalar(u32, goals.items, n) != null) return false;
+        const xy = n % s.area;
+        if (vias[xy] == 0 or vias[xy] == net) for (s.routable, 0..) |ok, l| {
+            const next: u32 = @intCast(l * s.area + xy);
+            if (ok and (track[next] == 0 or track[next] == net)) try todo.append(arena, next);
+        };
+        const w: i64 = s.w;
+        for ([_]i64{ 1, w + 1, w, w - 1, -1, -w - 1, -w, -w + 1 }) |d| {
+            const next: u32 = @intCast(@as(i64, n) + d);
+            if (track[next] == 0 or track[next] == net) try todo.append(arena, next);
+        }
+    }
+    return true;
+}
+
+fn findPairs(arena: std.mem.Allocator, board: *const Board, config: *const Config, skip: []const bool, mate: []u16) !void {
+    var ids: std.StringHashMapUnmanaged(u16) = .empty;
+    for (board.nets, skip, 0..) |n, sk, i| if (!sk) try ids.put(arena, n.name, @intCast(i));
+    for (config.pairs) |p| for (board.nets, skip, 0..) |n, sk, i| {
+        if (sk or mate[i] != 0) continue;
+        const at_p = std.mem.lastIndexOf(u8, n.name, p.p) orelse continue;
+        const other = ids.get(try std.mem.concat(arena, u8, &.{ n.name[0..at_p], p.n, n.name[at_p + p.p.len ..] })) orelse continue;
+        const has_pour = for (board.zones) |z| {
+            if (z.net == i or z.net == other) break true;
+        } else false;
+        if (other == i or mate[other] != 0 or has_pour or board.nets[other].class != n.class) continue;
+        mate[i] = other;
+        mate[other] = @intCast(i);
+    };
 }
 
 fn kindIndex(arena: std.mem.Allocator, kinds: *std.ArrayList(Kind), k: Kind) !usize {
@@ -204,7 +395,10 @@ fn at(s: Space, x: u32, y: u32) Point {
 /// How far copper is reduced from the net class's size. Vias are never `mid`.
 pub const Size = enum(u8) { full, mid, narrow };
 
-pub fn trackKind(s: Space, class: usize, size: Size) usize {
+pub fn trackKind(s: Space, net: u16, size: Size) usize {
+    const class = s.board.nets[net].class;
+    // The nets of a pair have their own full width, also where they run apart.
+    if (s.mate[net] != 0 and (size != .narrow or s.kinds[s.lead_kind[class]].r < s.kinds[s.neck_kind[class]].r)) return s.lead_kind[class];
     return switch (size) {
         .full => s.track_kind[class],
         .mid => s.mid_kind[class],
@@ -212,7 +406,7 @@ pub fn trackKind(s: Space, class: usize, size: Size) usize {
     };
 }
 pub fn width(s: Space, net: u16, size: Size) f64 {
-    return 2 * s.kinds[s.trackKind(s.board.nets[net].class, size)].r;
+    return 2 * s.kinds[s.trackKind(net, size)].r;
 }
 
 pub fn viaKind(s: Space, net: u16, size: Size) Kind {
@@ -301,14 +495,21 @@ pub fn reachFrom(s: Space, kind: Kind, r: f64, clearance: f64, drill_r: f64) f64
     return reach;
 }
 
-fn claim(s: Space, k: usize, layers: Board.LayerSet, shape: Shape, reach: f64, net: u16) void {
+/// Which net a kind of copper sees as owner: a pair counts as one net where it is one track.
+pub fn ownerOf(s: Space, k: usize, net: u16) u16 {
+    if (!s.kinds[k].pair or net == blocked or s.mate[net] == 0) return net;
+    return @min(net, s.mate[net]);
+}
+
+fn claim(s: Space, k: usize, layers: Board.LayerSet, shape: Shape, reach: f64, claimer: u16) void {
+    const net = s.ownerOf(k, claimer);
     if (reach <= 0) return;
     var it = s.near(shape, reach);
     while (it.next()) |i| {
         if (s.kinds[k].what == .via) {
             take(&s.own[k][i], net);
         } else {
-            var l = layers.iterator(.{});
+            var l = layers.intersectWith(s.kinds[k].layers).iterator(.{});
             while (l.next()) |layer| take(&s.own[k][layer * s.area + i], net);
         }
     }
@@ -339,10 +540,16 @@ fn markOutside(s: Space, arena: std.mem.Allocator) !void {
             for (cuts.items) |c| if (c > px) {
                 inside = !inside;
             };
-            if (inside) continue;
+            // The border is blocked in any case, so that no search can leave the grid.
+            if (inside and x > 0 and y > 0 and x + 1 < s.w and y + 1 < s.h) continue;
             const i = y * s.w + x;
             for (s.own, s.kinds) |o, k| {
-                for (0..if (k.what == .via) 1 else s.board.layers.len) |l| o[l * s.area + i] = blocked;
+                if (k.what == .via) {
+                    o[i] = blocked;
+                } else {
+                    var l = k.layers.iterator(.{});
+                    while (l.next()) |layer| o[layer * s.area + i] = blocked;
+                }
             }
         }
     }
@@ -429,9 +636,13 @@ fn markPour(s: Space, pour: Pour) void {
         };
     }
     // Other nets' pads, holes and the board edge never move, so take them out now.
-    for (pour.cells, s.own[pour.kind]) |*c, o| if (c.* == .pour and o != 0 and o != pour.net) {
-        c.* = .none;
-    };
+    var l = kind.layers.iterator(.{});
+    while (l.next()) |layer| {
+        const from = layer * s.area;
+        for (pour.cells[from..][0..s.area], s.own[pour.kind][from..][0..s.area]) |*c, o| if (c.* == .pour and o != 0 and o != pour.net) {
+            c.* = .none;
+        };
+    }
 }
 fn paint(s: Space, pour: Pour, layers: Board.LayerSet, shape: Shape, reach: f64, on_empty: Cell, on_pour: Cell) void {
     var it = s.near(shape, reach);
@@ -447,11 +658,17 @@ fn paint(s: Space, pour: Pour, layers: Board.LayerSet, shape: Shape, reach: f64,
 fn findTerminals(s: *Space, arena: std.mem.Allocator) !void {
     const b = s.board;
     const all = try arena.alloc([]const Terminal, b.nets.len);
+    const pads = try arena.alloc([]const geom.Box, b.nets.len);
+    @memset(pads, &.{});
+    s.pads = pads;
     for (all, 0..) |*out, net| {
         out.* = &.{};
-        if (net == Board.no_net) continue;
+        if (s.skip[net]) continue;
         var mine: std.ArrayList(Board.Item) = .empty;
         for (b.items) |i| if (i.net == net and i.shapes.len > 0) try mine.append(arena, i);
+        var boxes: std.ArrayList(geom.Box) = .empty;
+        for (mine.items) |i| if (i.kind == .pad) for (i.shapes) |shape| try boxes.append(arena, shape.box());
+        pads[net] = boxes.items;
         // Group the items that already touch.
         const group = try arena.alloc(usize, mine.items.len);
         for (group, 0..) |*g, i| g.* = i;
@@ -476,10 +693,22 @@ fn findTerminals(s: *Space, arena: std.mem.Allocator) !void {
         p.terminal[node] = @intCast(i);
     };
 }
+/// May the net's tracks be narrower than its class says here?
+pub fn mayNarrow(s: Space, net: u16, node: u32) bool {
+    const limit = s.narrow_within[s.board.nets[net].class];
+    if (limit == std.math.inf(f64)) return true;
+    const p = s.point(node);
+    for (s.pads[net]) |b| {
+        const x = @max(b.x0 - p.x, p.x - b.x1, 0);
+        const y = @max(b.y0 - p.y, p.y - b.y1, 0);
+        if (x * x + y * y < limit * limit) return true;
+    }
+    return false;
+}
 /// Can a track of the net, narrowed if need be, start anywhere on this copper?
 pub fn reachable(s: Space, net: u16, t: Terminal) bool {
-    const own = s.own[s.neck_kind[s.board.nets[net].class]];
-    for (t.nodes) |n| if (own[n] == 0 or own[n] == net) return true;
+    const own = s.own[s.trackKind(net, .narrow)];
+    for (t.nodes) |n| if (s.routable[n / s.area] and (own[n] == 0 or own[n] == net)) return true;
     return false;
 }
 fn touch(a: Board.Item, b: Board.Item) bool {

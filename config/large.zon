@@ -1,0 +1,12 @@
+// Settings for a big, dense board where a single attempt takes many minutes. List the
+// plane layers under `layers` with .route = false: that saves memory too.
+.{
+    .grid_mm = 0.1,
+    .via_cost = 5,
+    .attempts = 1,
+    // Each thread needs 12 bytes per grid point per layer with tracks.
+    .threads = 8,
+    .batch = 32,
+    .time_limit_s = 1800,
+    .progress = true,
+}

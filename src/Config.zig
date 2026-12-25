@@ -10,6 +10,17 @@ pub const Layer = struct {
     route: bool = true,
 };
 
+/// What a net class of the project needs beyond its KiCad settings.
+pub const Class = struct {
+    name: []const u8,
+    /// Tracks may only be narrower than the class says this close to the net's own pads. 0
+    /// means nowhere. Use it where the width sets the impedance.
+    narrow_within_mm: f64 = std.math.inf(f64),
+};
+/// The two nets of a differential pair have the same name, except that one has `p` where
+/// the other has `n`.
+pub const Pair = struct { p: []const u8, n: []const u8 };
+
 /// Spacing of the routing grid.
 grid_mm: f64 = 0.1,
 /// Cost of one via.
@@ -27,6 +38,16 @@ small_vias: bool = true,
 neck_cost: f32 = 4,
 /// Overrides per layer. Others cost 1; "power" layers carry no tracks unless listed here.
 layers: []const Layer = &.{},
+/// Overrides per net class.
+classes: []const Class = &.{},
+/// How to tell differential pairs. They run side by side at the width and gap of their net
+/// class, if both nets are in the same one.
+pairs: []const Pair = &.{.{ .p = "_P", .n = "_N" }},
+/// How far from its pads a pair may split up. Up to four times as far if there is no room for
+/// it to run side by side closer in.
+pair_fan_mm: f64 = 2.5,
+/// Cost of 1 mm of track where the two tracks of a pair run apart.
+pair_split_cost: f32 = 3,
 /// Route nets that the grid is too coarse for on one of half the spacing, before the rest.
 fine_pass: bool = true,
 /// Nets to leave alone.
@@ -44,6 +65,13 @@ cleanup_passes: u32 = 6,
 attempts: u32 = 16,
 /// Worker threads. 0 means one per CPU.
 threads: u32 = 0,
+/// Nets to route side by side within an attempt. They don't see each other's new paths, so
+/// more is faster but may take more rounds. The result doesn't depend on `threads`.
+batch: u32 = 1,
+/// After this many seconds, stop looking for something better and write the best result so
+/// far. Finishing off can take a little longer. 0 means no limit. With a limit, the result
+/// depends on the speed of the computer.
+time_limit_s: f64 = 0,
 /// Print each negotiation round of the first attempt.
 progress: bool = false,
 
@@ -52,8 +80,10 @@ pub fn parse(arena: std.mem.Allocator, source: [:0]const u8, diag: *std.zon.pars
 }
 
 pub fn check(c: Config) !void {
-    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost;
+    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.batch >= 1;
     if (!positive or c.attempts == 0 or c.max_rounds == 0) return error.BadConfig;
+    for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
+    for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;
     // The A* estimate assumes that no layer is cheaper than 1.
     for (c.layers) |l| if (l.cost < 1) return error.BadConfig;
 }

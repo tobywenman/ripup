@@ -6,6 +6,11 @@ const std = @import("std");
 const Space = @import("Space.zig");
 const Size = Space.Size;
 const Shape = @import("geom.zig").Shape;
+const geom = @import("geom.zig");
+const Point = geom.Point;
+const pages = @import("pages.zig");
+const pair = @import("pair.zig");
+const Wire = pair.Wire;
 const Router = @This();
 
 /// Grid nodes from one piece of copper to another. A change of layer is a via.
@@ -26,6 +31,8 @@ pub const Link = struct {
 };
 pub const Result = struct {
     links: []const []const Link,
+    /// Per net: its half of a differential pair.
+    wires: []const ?Wire,
     /// Connections that could not be made.
     missing: usize,
     /// Per net: a node on each piece of copper that is still cut off.
@@ -33,6 +40,10 @@ pub const Result = struct {
     cost: f64,
     vias: u32,
     length_mm: f64,
+    /// Differential pairs, how many of them run side by side, and for what share of their length.
+    pairs: u32 = 0,
+    coupled: u32 = 0,
+    coupled_share: f64 = 0,
     rounds: u32,
 
     pub fn betterThan(a: Result, b: Result) bool {
@@ -40,7 +51,29 @@ pub const Result = struct {
     }
 };
 
-const Spot = struct { kind: u16, index: u32 };
+/// Tells a run to finish early with what it has.
+pub const Stop = struct {
+    io: std.Io,
+    /// No more negotiation after this.
+    negotiate_until: ?std.Io.Timestamp = null,
+    /// No more clean-up after this.
+    until: ?std.Io.Timestamp = null,
+    asked: ?*const std.atomic.Value(bool) = null,
+
+    fn past(s: Stop, time: ?std.Io.Timestamp) bool {
+        if (s.asked) |a| if (a.load(.monotonic)) return true;
+        return if (time) |t| std.Io.Clock.awake.now(s.io).nanoseconds >= t.nanoseconds else false;
+    }
+    pub fn negotiation(s: Stop) bool {
+        return s.past(s.negotiate_until);
+    }
+    pub fn cleanup(s: Stop) bool {
+        return s.past(s.until);
+    }
+};
+
+/// A row of grid points.
+const Spot = struct { index: u32, len: u16, kind: u16 };
 const Net = struct {
     links: std.ArrayList(Link) = .empty,
     /// Where this net's tracks and vias keep other nets away.
@@ -48,8 +81,16 @@ const Net = struct {
     /// Grid points of its new vias. Only kept up to date while the net is being routed.
     vias: std.ArrayList(u32) = .empty,
     gaps: std.ArrayList(u32) = .empty,
+    wire: ?Wire = null,
+    /// The nets that are routed together with this one, itself first. Empty for the second
+    /// net of a pair, which goes with the first.
+    unit: []const u16 = &.{},
     active: bool = false,
+    /// Routed since it was last ripped up, even if with gaps.
+    routed: bool = false,
     pour: ?usize = null,
+    /// Around its pads.
+    box: Bounds = undefined,
 };
 const Open = struct {
     /// Cost so far plus the estimate to go.
@@ -63,9 +104,22 @@ const Open = struct {
     }
 };
 const Queue = std.PriorityQueue(Open, void, Open.order);
-const State = struct { cost: f32, seen: u32, from: u8, size: Size = .full };
-const Label = struct { of: u32, piece: u16 };
-const Bounds = struct { x0: i32, y0: i32, x1: i32, y1: i32, layers: u32 };
+const State = struct { cost: f32, seen: u16, from: u8, size: Size = .full };
+const Label = struct { of: u16, piece: u16 };
+const Bounds = struct {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    layers: u32,
+
+    fn with(a: Bounds, b: Bounds) Bounds {
+        return .{ .x0 = @min(a.x0, b.x0), .y0 = @min(a.y0, b.y0), .x1 = @max(a.x1, b.x1), .y1 = @max(a.y1, b.y1), .layers = a.layers | b.layers };
+    }
+    fn overlaps(a: Bounds, b: Bounds) bool {
+        return a.x0 <= b.x1 and b.x0 <= a.x1 and a.y0 <= b.y1 and b.y0 <= a.y1;
+    }
+};
 
 /// `from` values: 0-7 a step in that direction, `start`, or `via` + the layer left.
 const start = 254;
@@ -74,89 +128,954 @@ const dx = [8]i32{ 1, 1, 0, -1, -1, -1, 0, 1 };
 const dy = [8]i32{ 0, 1, 1, 1, 0, -1, -1, -1 };
 
 gpa: std.mem.Allocator,
-/// Holds links; they are small, so nothing is freed until the attempt ends.
+/// Holds the results.
 arena: std.mem.Allocator,
 s: *const Space,
 rng: std.Random.DefaultPrng,
 nets: []Net,
 /// Per kind and node: how many nets keep it from being used.
 users: [][]u8,
-/// Per kind and node: price added by past clashes.
-history: [][]f32,
-marks: [][]u32,
-mark: u32 = 0,
+/// Per kind and node: how often nets clashed there.
+history: [][]u16,
 clash_cost: f32,
 /// Clashes are forbidden, not just expensive.
 strict: bool = false,
 show_progress: bool = false,
+stop: ?Stop = null,
 
-/// Search state per node, valid if `seen` matches `search`.
-at: []State,
-search: u32 = 0,
-queue: Queue = .empty,
-/// Which piece of the current net's copper a node belongs to, if `of` matches `labels`.
-label: []Label,
-labels: u32 = 0,
+workers: []Worker,
+/// Holds the links of finished rounds. The workers' arenas hold those of the current one.
+kept: std.heap.ArenaAllocator,
+/// Nodes the current net already keeps away, for one kind at a time. All zero in between.
+marks: []bool,
+strokes: std.ArrayList(Stroke) = .empty,
+points: std.ArrayList(u32) = .empty,
 
-pub fn init(gpa: std.mem.Allocator, arena: std.mem.Allocator, s: *const Space, seed: u64) !Router {
+/// One straight track, or a via if `layer` is null.
+const Stroke = struct {
+    pts: [2]Point,
+    half: f64,
+    drill_r: f64 = 0,
+    layer: ?u32,
+
+    fn shape(t: *const Stroke) Shape {
+        return .{ .pts = t.pts[0..if (t.layer == null) 1 else 2] };
+    }
+    /// Where it keeps copper of some kind away.
+    fn layersFor(t: *const Stroke, kind: Space.Kind) @TypeOf(kind.layers) {
+        const l = t.layer orelse return kind.layers;
+        if (kind.what == .via) return kind.layers;
+        var out: @TypeOf(kind.layers) = .empty;
+        if (kind.layers.isSet(l)) out.set(l);
+        return out;
+    }
+};
+
+/// What a thread needs to route a net while others do the same.
+const Worker = struct {
+    r: *Router,
+    arena: std.heap.ArenaAllocator,
+    /// Search state per node, valid if `seen` matches `search`.
+    at: []State,
+    search: u16 = 0,
+    queue: Queue = .empty,
+    /// Which piece of the current net's copper a node belongs to, if `of` matches `labels`.
+    label: []Label,
+    labels: u16 = 0,
+    /// Per kind: where the other net of the pair keeps the current one away.
+    avoid: [][]bool,
+    avoided: std.ArrayList(Spot) = .empty,
+    strokes: std.ArrayList(Stroke) = .empty,
+
+    /// Routes a net, or both nets of a pair.
+    fn routeUnit(w: *Worker, net: u16) !void {
+        const r = w.r;
+        const unit = r.nets[net].unit;
+        if (unit.len < 2) return w.route(net);
+        // If a net can't get to its end of the pair, there may be more room further from the pads.
+        for ([_]usize{ 0, 8, 16 }) |off| {
+            // Under a chip the pair may only have room some way from its pads.
+            const wires = for ([_]f64{ 1, 2, 4 }) |times| {
+                if (try w.findWires(unit, times * r.s.config.pair_fan_mm, off)) |x| break x;
+            } else break;
+            if (try w.routeBoth(unit, wires)) return;
+            for (unit) |m| r.ripUpOne(m);
+        }
+        _ = try w.routeBoth(unit, null);
+    }
+
+    /// Routes the rest of a pair. Returns false if something is still missing.
+    fn routeBoth(w: *Worker, unit: []const u16, wires: ?[2]Wire) !bool {
+        const r = w.r;
+        // The first net keeps clear of the other's wire, the second of all of the first. If the
+        // first gets in the way of the second, they swap.
+        for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+            for (unit, 0..) |m, i| {
+                r.ripUpOne(m);
+                r.nets[m].wire = if (wires) |x| x[i] else null;
+            }
+            for (order) |i| {
+                try w.keepClearOf(unit[1 - i]);
+                defer w.forget();
+                try w.route(unit[i]);
+            }
+            if (r.nets[unit[0]].gaps.items.len + r.nets[unit[1]].gaps.items.len == 0) return true;
+        }
+        return false;
+    }
+
+    fn keepClearOf(w: *Worker, other: u16) !void {
+        const r = w.r;
+        const s = r.s;
+        const class = s.board.classOf(other);
+        const c = s.board.nets[other].class;
+        try r.strokesOf(other, &w.strokes);
+        const kinds = [_]usize{ s.track_kind[c], s.mid_kind[c], s.neck_kind[c], s.lead_kind[c], s.via_kind[c], s.small_kind[c] };
+        for (kinds, 0..) |k, i| {
+            if (std.mem.indexOfScalar(usize, kinds[0..i], k) != null) continue;
+            const kind = s.kinds[k];
+            for (w.strokes.items) |*stroke| {
+                var it = s.near(stroke.shape(), s.reachFrom(kind, stroke.half, class.clearance, stroke.drill_r));
+                while (it.next()) |xy| {
+                    var l = stroke.layersFor(kind).iterator(.{});
+                    while (l.next()) |layer| {
+                        const index: u32 = if (kind.what == .via) xy else @intCast(layer * s.area + xy);
+                        if (!w.avoid[k][index]) {
+                            w.avoid[k][index] = true;
+                            try w.avoided.append(r.gpa, .{ .index = index, .len = 1, .kind = @intCast(k) });
+                        }
+                        if (kind.what == .via) break;
+                    }
+                }
+            }
+        }
+    }
+    fn forget(w: *Worker) void {
+        for (w.avoided.items) |p| w.avoid[p.kind][p.index] = false;
+        w.avoided.clearRetainingCapacity();
+    }
+
+    const Station = struct { at: Point, pads: [2]Point, layers: u32 };
+
+    /// Pads of the two nets that belong together, as the two ends of the pair's run.
+    fn stations(w: *Worker, a: std.mem.Allocator, unit: []const u16) !?[2]Station {
+        const r = w.r;
+        const s = r.s;
+        const most_apart = 8;
+        // Not worth it for less.
+        const most_short = 2;
+        var list: std.ArrayList(Station) = .empty;
+        var used: [2][]bool = undefined;
+        for (unit, &used) |m, *u| {
+            u.* = try a.alloc(bool, s.terminals[m].len);
+            @memset(u.*, false);
+        }
+        while (true) {
+            var best: struct { d: f64 = most_apart, i: usize = 0, j: usize = 0 } = .{};
+            for (s.terminals[unit[0]], 0..) |p, i| for (s.terminals[unit[1]], 0..) |n, j| {
+                if (used[0][i] or used[1][j]) continue;
+                const d = r.middle(p.nodes).sub(r.middle(n.nodes)).len();
+                if (d < best.d) best = .{ .d = d, .i = i, .j = j };
+            };
+            if (best.d == most_apart) break;
+            used[0][best.i] = true;
+            used[1][best.j] = true;
+            const nodes = [2][]const u32{ s.terminals[unit[0]][best.i].nodes, s.terminals[unit[1]][best.j].nodes };
+            const p = r.middle(nodes[0]);
+            const n = r.middle(nodes[1]);
+            try list.append(a, .{ .at = .{ .x = (p.x + n.x) / 2, .y = (p.y + n.y) / 2 }, .pads = .{ p, n }, .layers = r.bounds(nodes[0]).layers & r.bounds(nodes[1]).layers });
+        }
+        // With more than two, the longest leg of the tree that joins them runs as a pair.
+        if (list.items.len < 2) return null;
+        var joined: usize = 1;
+        var longest: struct { d: f64 = 0, ends: [2]Station = undefined } = .{};
+        while (joined < list.items.len) : (joined += 1) {
+            var next: struct { d: f64 = std.math.inf(f64), from: usize = 0, to: usize = 0 } = .{};
+            for (list.items[0..joined], 0..) |x, i| for (list.items[joined..], joined..) |y, j| {
+                const d = x.at.sub(y.at).len();
+                if (d < next.d) next = .{ .d = d, .from = i, .to = j };
+            };
+            if (next.d > longest.d) longest = .{ .d = next.d, .ends = .{ list.items[next.from], list.items[next.to] } };
+            std.mem.swap(Station, &list.items[joined], &list.items[next.to]);
+        }
+        return if (longest.d > most_short) longest.ends else null;
+    }
+
+    /// Finds a way for both nets of a pair side by side, on one layer, from near one pair of
+    /// pads to near another.
+    fn findWires(w: *Worker, unit: []const u16, fan: f64, least_off: usize) !?[2]Wire {
+        const r = w.r;
+        const s = r.s;
+        var temp: std.heap.ArenaAllocator = .init(r.gpa);
+        defer temp.deinit();
+        const a = temp.allocator();
+        const ends = try w.stations(a, unit) orelse return null;
+        const net = unit[0];
+        const class = s.board.nets[net].class;
+        const k = s.pair_kind[class];
+        const owner = s.ownerOf(k, net);
+        const apart: f64 = 2 * s.config.pair_split_cost;
+        const history_cost = s.config.history_cost;
+        w.newSearch();
+        w.queue.clearRetainingCapacity();
+        const atLeast = struct {
+            fn f(p: Point, to: Point, radius: f64) f32 {
+                return @floatCast(2 * @max(0, p.sub(to).len() - radius) * (1 - 1e-6));
+            }
+        }.f;
+        var it = s.near(.{ .pts = &.{ends[0].at} }, fan);
+        while (it.next()) |xy| for (s.routable, 0..) |ok, l| {
+            const node: u32 = @intCast(l * s.area + xy);
+            if (!ok or (s.own[k][node] != 0 and s.own[k][node] != owner) or (r.strict and r.users[k][node] > 0)) continue;
+            const p = s.point(xy);
+            const cost: f32 = @floatCast(apart * p.sub(ends[0].at).len() + w.viasTo(ends[0], l));
+            w.at[node] = .{ .cost = cost, .seen = w.search, .from = start };
+            try w.queue.push(r.gpa, .{ .f = cost + atLeast(p, ends[1].at, fan), .cost = cost, .node = node });
+        };
+        var best: struct { cost: f64 = std.math.inf(f64), node: u32 = 0 } = .{};
+        while (w.queue.pop()) |open| {
+            if (open.f >= best.cost) break;
+            const node = open.node;
+            const base = w.at[node].cost;
+            if (open.cost > base) continue;
+            const layer = node / s.area;
+            const here = s.point(node);
+            const left = here.sub(ends[1].at).len();
+            if (left < fan) {
+                const total = base + apart * left + w.viasTo(ends[1], layer);
+                if (total < best.cost) best = .{ .cost = total, .node = node };
+            }
+            const from = w.at[node].from;
+            for (0..8) |d| {
+                const next: u32 = @intCast(@as(i64, node) + dy[d] * @as(i64, s.w) + dx[d]);
+                if (s.own[k][next] != 0 and s.own[k][next] != owner) continue;
+                const users = r.users[k][next];
+                if (r.strict and users > 0) continue;
+                const len: f32 = @floatCast(if (d % 2 == 0) s.grid else s.grid * std.math.sqrt2);
+                var cost = base + 2 * len * (s.layer_cost[layer] + history_cost * @as(f32, @floatFromInt(r.history[k][next])) + r.clash_cost * @as(f32, @floatFromInt(users)));
+                if (from < 8) {
+                    const turn = @abs(@as(i32, @intCast(d)) - from);
+                    if (@min(turn, 8 - turn) > 1) continue;
+                    if (turn != 0) cost += 2 * s.config.bend_cost;
+                }
+                if (w.known(next, cost)) continue;
+                w.at[next] = .{ .cost = cost, .seen = w.search, .from = @intCast(d) };
+                try w.queue.push(r.gpa, .{ .f = cost + atLeast(s.point(next), ends[1].at, fan), .cost = cost, .node = next });
+            }
+        }
+        if (best.cost == std.math.inf(f64)) return null;
+        const path = (try w.trace(best.node)).nodes;
+        // Take a little off the ends until both have room to get onto the grid.
+        const most_off = least_off + 20;
+        for (least_off..most_off) |off_a| {
+            const from = @min(off_a, path.len);
+            for (least_off..most_off) |off_b| {
+                if (path.len < from + off_b + 5) break;
+                switch (try w.makeWires(a, unit, ends, path[from .. path.len - off_b])) {
+                    .wires => |x| return x,
+                    .bad_start => break,
+                    .bad_end => continue,
+                }
+            }
+        }
+        return null;
+    }
+    fn viasTo(w: *Worker, station: Station, layer: usize) f64 {
+        return if (station.layers & layerBit(@intCast(layer)) != 0) 0 else 2 * w.r.s.config.via_cost;
+    }
+
+    /// Makes two tracks out of the path of a pair.
+    fn makeWires(w: *Worker, a: std.mem.Allocator, unit: []const u16, ends: [2]Station, path: []const u32) !union(enum) { wires: [2]Wire, bad_start, bad_end } {
+        const r = w.r;
+        const s = r.s;
+        const class = s.board.classOf(unit[0]);
+        const c = s.board.nets[unit[0]].class;
+        var middle_line: std.ArrayList(Point) = .empty;
+        const line: Link = .{ .nodes = path, .size = blk: {
+            const size = try a.alloc(Size, path.len);
+            @memset(size, .full);
+            break :blk size;
+        } };
+        var i: usize = 0;
+        try middle_line.append(a, s.point(path[0]));
+        while (i + 1 < path.len) {
+            i = line.runEnd(i, s.area);
+            try middle_line.append(a, s.point(path[i]));
+        }
+        const apart = class.pair_width + class.pair_gap;
+        var sides: [2][]Point = .{ try pair.beside(a, middle_line.items, apart / 2), try pair.beside(a, middle_line.items, -apart / 2) };
+        // Give each net the side its pads are on.
+        var sum: [2]f64 = .{ 0, 0 };
+        for (ends, [_]bool{ true, false }) |e, first| for (0..2) |m| for (0..2) |side| {
+            const t = sides[side];
+            sum[m ^ side] += e.pads[m].sub(if (first) t[0] else t[t.len - 1]).len();
+        };
+        if (sum[1] < sum[0]) std.mem.swap([]Point, &sides[0], &sides[1]);
+
+        // The search took the pads of both nets for its own, but each track has to keep clear
+        // of the other net's.
+        for (unit, sides) |m, side| for (s.board.items) |item| {
+            if (item.net != s.mate[m] or (item.hole == null and !item.layers.isSet(path[0] / s.area))) continue;
+            const clear = class.pair_width / 2 + @max(class.clearance, item.clearance);
+            const hole_clear = class.pair_width / 2 + s.board.rules.hole_clearance;
+            for (side[0 .. side.len - 1], side[1..]) |p, q| {
+                const steps: usize = @intFromFloat(@ceil(p.sub(q).len() / 0.05));
+                for (0..steps + 1) |j| {
+                    const t = @as(f64, @floatFromInt(j)) / @as(f64, @floatFromInt(@max(1, steps)));
+                    const at: Point = .{ .x = p.x + (q.x - p.x) * t, .y = p.y + (q.y - p.y) * t };
+                    const near_hole = if (item.hole) |h| h.shape.distance(at).d < hole_clear else false;
+                    const near_pad = for (item.shapes) |shape| {
+                        if (item.layers.isSet(path[0] / s.area) and shape.distance(at).d < clear) break true;
+                    } else false;
+                    if (near_hole or near_pad)
+                        return if (at.sub(ends[0].at).len() < at.sub(ends[1].at).len()) .bad_start else .bad_end;
+                }
+            }
+        };
+
+        // Lead each end to a grid node.
+        const lead = s.lead_kind[c];
+        const need = class.pair_width + class.clearance;
+        const need_round = @sqrt(need * need + s.grid * s.grid / 2);
+        var nodes: [2][2]u32 = undefined; // per net and end
+        for (0..2) |end| {
+            var tips: [2][2]Point = undefined;
+            for (sides, &tips) |t, *tip| tip.* = if (end == 0) .{ t[0], t[1] } else .{ t[t.len - 1], t[t.len - 2] };
+            var best: struct { d: f64 = std.math.inf(f64), n: [2]u32 = undefined } = .{};
+            var options: [2]std.ArrayList(u32) = @splat(.empty);
+            for (unit, tips, 0..) |m, tip, j| {
+                var it = s.near(.{ .pts = &.{tip[0]} }, 2.5 * s.grid);
+                while (it.next()) |xy| {
+                    const node: u32 = path[0] / s.area * s.area + xy;
+                    const p = s.point(xy);
+                    const other = tips[1 - j];
+                    if ((geom.Shape{ .pts = &other }).distance(p).d < need_round) continue;
+                    if (try w.hasRoom(m, lead, tip[0], node)) try options[j].append(a, node);
+                }
+            }
+            for (options[0].items) |x| for (options[1].items) |y| {
+                const px = s.point(x);
+                const py = s.point(y);
+                const d = px.sub(tips[0][0]).len() + py.sub(tips[1][0]).len();
+                if (d >= best.d or px.sub(py).len() < need_round) continue;
+                const sx = [2]Point{ tips[0][0], px };
+                const sy = [2]Point{ tips[1][0], py };
+                if (@min(pair.gap(sx, sy), pair.gap(sx, tips[1]), pair.gap(tips[0], sy)) < class.pair_width + class.clearance - 1e-6) continue;
+                if ((geom.Shape{ .pts = &sy }).distance(px).d < need_round or (geom.Shape{ .pts = &sx }).distance(py).d < need_round) continue;
+                best = .{ .d = d, .n = .{ x, y } };
+            };
+            if (best.d == std.math.inf(f64)) return if (end == 0) .bad_start else .bad_end;
+            nodes[0][end] = best.n[0];
+            nodes[1][end] = best.n[1];
+        }
+        const keep = w.arena.allocator();
+        const centre = try keep.dupe(u32, path);
+        var out: [2]Wire = undefined;
+        for (&out, sides, nodes) |*wire, side, n| {
+            const pts = try keep.alloc(Point, side.len + 2);
+            pts[0] = s.point(n[0]);
+            @memcpy(pts[1..][0..side.len], side);
+            pts[pts.len - 1] = s.point(n[1]);
+            wire.* = .{ .pts = pts, .layer = path[0] / s.area, .width = class.pair_width, .ends = n, .centre = centre };
+        }
+        return .{ .wires = out };
+    }
+    /// Is there room for a short track from a point off the grid to `node`? If all four grid
+    /// points around every place on the way are free, there is.
+    fn hasRoom(w: *Worker, net: u16, lead: usize, from: Point, node: u32) !bool {
+        const r = w.r;
+        const s = r.s;
+        const to = s.point(node);
+        const steps: usize = 1 + @as(usize, @intFromFloat(@ceil(to.sub(from).len() / s.grid * 8)));
+        for (0..steps + 1) |i| {
+            const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
+            const gx = (from.x + (to.x - from.x) * t - s.origin.x) / s.grid;
+            const gy = (from.y + (to.y - from.y) * t - s.origin.y) / s.grid;
+            for ([_]f64{ @floor(gx + 1e-6), @ceil(gx - 1e-6) }) |x| for ([_]f64{ @floor(gy + 1e-6), @ceil(gy - 1e-6) }) |y| {
+                const n = node / s.area * s.area + @as(u32, @intFromFloat(y)) * s.w + @as(u32, @intFromFloat(x));
+                if (!r.isOpen(lead, net, n)) return false;
+            };
+        }
+        return true;
+    }
+
+    /// Joins all copper of one net. The net must have been ripped up.
+    fn route(w: *Worker, net: u16) !void {
+        const r = w.r;
+        var temp: std.heap.ArenaAllocator = .init(r.gpa);
+        defer temp.deinit();
+        const a = temp.allocator();
+        const n = &r.nets[net];
+
+        var pieces: std.ArrayList(Piece) = .empty;
+        if (w.labels == std.math.maxInt(u16)) {
+            @memset(w.label, .{ .of = 0, .piece = 0 });
+            w.labels = 0;
+        }
+        w.labels += 1;
+        for (r.s.terminals[net]) |t| {
+            if (n.pour) |p| {
+                if (w.labelOf(t.nodes[0]) != null) continue; // the pour already joins it to another
+                try pieces.append(a, try w.flood(a, r.s.pours[p], t.nodes, @intCast(pieces.items.len)));
+            } else {
+                var piece: Piece = .{ .nodes = .empty, .box = undefined };
+                try piece.nodes.appendSlice(a, t.nodes);
+                for (t.nodes) |node| w.setLabel(node, @intCast(pieces.items.len));
+                piece.box = r.bounds(t.nodes);
+                try pieces.append(a, piece);
+            }
+        }
+
+        if (n.wire) |wire| {
+            var piece: Piece = .{ .nodes = .empty, .box = r.bounds(&wire.ends) };
+            for (wire.ends) |node| {
+                w.setLabel(node, @intCast(pieces.items.len));
+                try piece.nodes.append(a, node);
+            }
+            try pieces.append(a, piece);
+        }
+
+        var left = pieces.items.len;
+        var current: usize = 0;
+        while (left > 1) {
+            // Link small islands to big ones; grow other nets outward from one pad.
+            if (n.pour != null or pieces.items[current].nodes.items.len == 0) {
+                var least: usize = std.math.maxInt(usize);
+                for (pieces.items, 0..) |p, i| if (p.nodes.items.len > 0 and p.nodes.items.len < least) {
+                    least = p.nodes.items.len;
+                    current = i;
+                };
+            }
+            left -= 1;
+            const found = w.findPath(net, pieces.items, @intCast(current), if ((r.strict and n.pour == null) or w.avoided.items.len > 0) 200_000 else std.math.maxInt(usize)) catch |e| switch (e) {
+                error.LongSearch => if (n.wire != null) null else if (try w.shutIn(a, net, pieces.items)) |p| {
+                    try n.gaps.append(w.arena.allocator(), pieces.items[p].nodes.items[0]);
+                    for (pieces.items[p].nodes.items) |node| w.label[node].of = 0;
+                    pieces.items[p].nodes = .empty;
+                    continue;
+                } else try w.findPath(net, pieces.items, @intCast(current), std.math.maxInt(usize)),
+                else => return e,
+            };
+            const link = found orelse {
+                try n.gaps.append(w.arena.allocator(), pieces.items[current].nodes.items[0]);
+                for (pieces.items[current].nodes.items) |node| w.label[node].of = 0;
+                pieces.items[current].nodes = .empty;
+                continue;
+            };
+            try n.links.append(w.arena.allocator(), link);
+            for (link.nodes[0 .. link.nodes.len - 1], link.nodes[1..]) |b, c| {
+                if (b % r.s.area == c % r.s.area) try n.vias.append(w.arena.allocator(), b % r.s.area);
+            }
+            const hit = w.labelOf(link.nodes[link.nodes.len - 1]).?;
+            const keep = if (pieces.items[hit].nodes.items.len > pieces.items[current].nodes.items.len) hit else current;
+            const gone = if (keep == hit) current else hit;
+            const into = &pieces.items[keep];
+            for ([_][]const u32{ link.nodes, pieces.items[gone].nodes.items }) |nodes| for (nodes) |node| {
+                if (w.labelOf(node) == @as(u16, @intCast(keep))) continue;
+                w.setLabel(node, @intCast(keep));
+                try into.nodes.append(a, node);
+            };
+            into.box = into.box.with(pieces.items[gone].box).with(r.bounds(link.nodes));
+            pieces.items[gone].nodes = .empty;
+            current = keep;
+        }
+        n.routed = true;
+    }
+
+    fn labelOf(w: *Worker, node: u32) ?u16 {
+        const l = w.label[node];
+        return if (l.of == w.labels) l.piece else null;
+    }
+    fn setLabel(w: *Worker, node: u32, l: u16) void {
+        w.label[node] = .{ .of = w.labels, .piece = l };
+    }
+    /// Everything the pour joins to `seeds`, with the other nets' tracks where they are now.
+    fn flood(w: *Worker, a: std.mem.Allocator, pour: Space.Pour, seeds: []const u32, l: u16) !Piece {
+        const r = w.r;
+        const s = r.s;
+        // Only the distance estimate uses the box, and pours search without one.
+        var piece: Piece = .{ .nodes = .empty, .box = .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0, .layers = 0 } };
+        for (seeds) |node| if (w.labelOf(node) == null) {
+            w.setLabel(node, l);
+            try piece.nodes.append(a, node);
+        };
+        const opened = try a.alloc(bool, s.terminals[pour.net].len);
+        @memset(opened, false);
+        var i: usize = 0;
+        while (i < piece.nodes.items.len) : (i += 1) {
+            const node = piece.nodes.items[i];
+            for ([_]i64{ 1, -1, s.w, -@as(i64, s.w) }) |d| {
+                const next: u32 = @intCast(std.math.clamp(@as(i64, node) + d, 0, @as(i64, @intCast(pour.cells.len - 1))));
+                if (w.labelOf(next) != null) continue;
+                switch (pour.cells[next]) {
+                    .none => continue,
+                    .pad => {},
+                    .pour => if (r.users[pour.kind][next] > 0) continue,
+                }
+                w.setLabel(next, l);
+                try piece.nodes.append(a, next);
+            }
+            // Reaching a plated hole gives access to the other layers.
+            const t = pour.terminal[node];
+            if (t == 0 or opened[t - 1]) continue;
+            opened[t - 1] = true;
+            for (s.terminals[pour.net][t - 1].nodes) |other| if (w.labelOf(other) == null) {
+                w.setLabel(other, l);
+                try piece.nodes.append(a, other);
+            };
+        }
+        return piece;
+    }
+
+    /// Finds a piece that nothing can get to, if there is one. Such a piece usually sits in
+    /// a small pocket, while `findPath` would search the rest of the board before it gave up.
+    fn shutIn(w: *Worker, a: std.mem.Allocator, net: u16, pieces: []const Piece) !?usize {
+        const most = 3_000_000;
+        const r = w.r;
+        const s = r.s;
+        const class = s.board.nets[net].class;
+        const holes = [_]usize{ s.via_kind[class], s.small_kind[class] };
+        var todo: std.ArrayList(u32) = .empty;
+        next_piece: for (pieces, 0..) |p, i| {
+            if (p.nodes.items.len == 0) continue;
+            w.newSearch();
+            todo.clearRetainingCapacity();
+            for (p.nodes.items) |n| if (w.hasTrackRoom(net, n) and s.routable[n / s.area]) try w.visit(a, &todo, n);
+            var at: usize = 0;
+            while (at < todo.items.len) : (at += 1) {
+                if (at > most) continue :next_piece;
+                const n = todo.items[at];
+                if (w.labelOf(n)) |l| if (l != i) continue :next_piece;
+                const xy = n % s.area;
+                for (0..8) |d| {
+                    const next: u32 = @intCast(@as(i64, n) + dy[d] * @as(i64, s.w) + dx[d]);
+                    if (w.hasTrackRoom(net, next)) try w.visit(a, &todo, next);
+                }
+                if (w.isFree(holes[0], net, xy) or w.isFree(holes[1], net, xy)) for (s.routable, 0..) |ok, l| {
+                    const next: u32 = @intCast(l * s.area + xy);
+                    if (ok or w.labelOf(next) != null) {
+                        // Copper that only a via can get to may lie on a layer without tracks.
+                        if (w.labelOf(next)) |other| if (other != i) continue :next_piece;
+                        if (w.hasTrackRoom(net, next)) try w.visit(a, &todo, next);
+                    }
+                };
+            }
+            return i;
+        }
+        return null;
+    }
+    /// Does any track the net may have here fit?
+    fn hasTrackRoom(w: *Worker, net: u16, node: u32) bool {
+        const s = w.r.s;
+        return w.isFree(s.trackKind(net, if (s.mayNarrow(net, node)) .narrow else .full), net, node);
+    }
+    /// May the net put this kind of copper here? Never where the other net of a pair is.
+    fn isFree(w: *Worker, kind: usize, net: u16, i: u32) bool {
+        return w.r.isOpen(kind, net, i) and !w.avoid[kind][i];
+    }
+    fn visit(w: *Worker, a: std.mem.Allocator, todo: *std.ArrayList(u32), node: u32) !void {
+        if (w.at[node].seen == w.search) return;
+        w.at[node].seen = w.search;
+        try todo.append(a, node);
+    }
+    fn newSearch(w: *Worker) void {
+        if (w.search == std.math.maxInt(u16)) {
+            @memset(w.at, .{ .cost = 0, .seen = 0, .from = start });
+            w.search = 0;
+        }
+        w.search += 1;
+    }
+
+    /// Cheapest path from piece `source` to any other piece (A*). Fails after `most` steps.
+    fn findPath(w: *Worker, net: u16, pieces: []const Piece, source: u16, most: usize) !?Link {
+        const special = w.avoided.items.len > 0 or w.r.s.narrow_within[w.r.s.board.nets[net].class] < std.math.inf(f64);
+        return if (special) w.searchPath(true, net, pieces, source, most) else w.searchPath(false, net, pieces, source, most);
+    }
+    /// `special` nets have a pair's other net to keep clear of, or may not be narrowed
+    /// everywhere. The rest go without those checks, which saves time.
+    fn searchPath(w: *Worker, comptime special: bool, net: u16, pieces: []const Piece, source: u16, most: usize) !?Link {
+        const r = w.r;
+        const s = r.s;
+        const class = s.board.nets[net].class;
+        // The widths to choose from, without repeats.
+        var widths: [3]Width = undefined;
+        var count: usize = 0;
+        for (std.enums.values(Size)) |size| {
+            const k = s.trackKind(net, size);
+            for (widths[0..count]) |o| {
+                if (o.kind == k) break;
+            } else {
+                widths[count] = .{ .kind = k, .size = size, .own = s.own[k], .users = r.users[k], .history = r.history[k], .factor = r.factor(size) };
+                count += 1;
+            }
+        }
+        const vk = s.via_kind[class];
+        const nk = s.trackKind(net, .narrow);
+        const own_neck = s.own[nk];
+        const sk = s.small_kind[class];
+        const own_via = s.own[vk];
+        const own_small = s.own[sk];
+        const g: f32 = @floatCast(s.grid);
+        const history_cost = s.config.history_cost;
+        const estimate = r.nets[net].pour == null;
+        w.newSearch();
+        w.queue.clearRetainingCapacity();
+        for (pieces[source].nodes.items) |node| {
+            if (!s.routable[node / s.area] and r.nets[net].pour == null) continue;
+            if (own_neck[node] != 0 and own_neck[node] != net) continue;
+            if (r.strict and r.users[nk][node] > 0) continue;
+            if (special and w.avoid[nk][node]) continue;
+            if (w.at[node].seen == w.search) continue;
+            w.at[node] = .{ .cost = 0, .seen = w.search, .from = start };
+            try w.queue.push(r.gpa, .{ .f = if (estimate) w.toGo(pieces, source, node) else 0, .cost = 0, .node = node });
+        }
+        var steps: usize = 0;
+        while (w.queue.pop()) |open| {
+            steps += 1;
+            if (steps > most) return error.LongSearch;
+            const node = open.node;
+            const base = w.at[node].cost;
+            if (open.cost > base) continue; // a cheaper way here was found since
+            if (w.labelOf(node)) |l| if (l != source) return try w.trace(node);
+
+            const layer = node / s.area;
+            const xy = node % s.area;
+            const from = w.at[node].from;
+            // A step needs room for its width at both ends.
+            var fits: [3]bool = undefined;
+            for (widths[0..count], fits[0..count]) |x, *f| f.* = (x.own[node] == 0 or x.own[node] == net) and !(r.strict and x.users[node] > 0);
+            if (special) {
+                const narrow = count == 1 or s.mayNarrow(net, node);
+                for (widths[0..count], fits[0..count]) |x, *f| f.* = f.* and !w.avoid[x.kind][node] and (narrow or x.size == .full);
+            }
+            if (s.routable[layer]) for (0..8) |d| {
+                // The border is always blocked, so a step never leaves the grid.
+                const next: u32 = @intCast(@as(i64, node) + dy[d] * @as(i64, s.w) + dx[d]);
+                const o = own_neck[next];
+                if (o != 0 and o != net) continue; // not even a narrow track fits
+                const len: f32 = if (d % 2 == 0) g else g * std.math.sqrt2;
+                var step = std.math.inf(f32);
+                var size: Size = .full;
+                for (widths[0..count], fits[0..count]) |x, fit| {
+                    if (!fit or (x.own[next] != 0 and x.own[next] != net)) continue;
+                    if (special and w.avoid[x.kind][next]) continue;
+                    const users = x.users[next];
+                    if (r.strict and users > 0) continue;
+                    const c = len * (s.layer_cost[layer] * x.factor + history_cost * @as(f32, @floatFromInt(x.history[next])) + r.clash_cost * @as(f32, @floatFromInt(users)));
+                    if (c < step) {
+                        step = c;
+                        size = x.size;
+                    }
+                }
+                if (step == std.math.inf(f32)) continue;
+                var cost = base + step;
+                if (from < 8) {
+                    const turn = @abs(@as(i32, @intCast(d)) - from);
+                    const eighths = @min(turn, 8 - turn);
+                    if (eighths > 2) continue;
+                    cost += s.config.bend_cost * @as(f32, if (eighths == 2) 4 else @floatFromInt(eighths));
+                }
+                try w.reach(pieces, source, next, cost, @intCast(d), size, estimate);
+            };
+            if (from >= via and from != start) continue;
+            var hop = std.math.inf(f32);
+            var via_size: Size = .full;
+            for ([_]usize{ vk, sk }, [_][]const u16{ own_via, own_small }, [_]f32{ 1, s.config.neck_cost }) |k, o, price| {
+                if (o[xy] != 0 and o[xy] != net) continue;
+                if (special and w.avoid[k][xy]) continue;
+                const users = r.users[k][xy];
+                if (r.strict and users > 0) continue;
+                const c = s.config.via_cost * price + history_cost * @as(f32, @floatFromInt(r.history[k][xy])) + 10 * r.clash_cost * @as(f32, @floatFromInt(users));
+                if (c < hop) {
+                    hop = c;
+                    via_size = if (k == vk) .full else .narrow;
+                }
+                if (sk == vk) break;
+            }
+            if (hop == std.math.inf(f32)) continue;
+            const cost = base + hop;
+            for (0..s.board.layers.len) |l| {
+                const next: u32 = @intCast(l * s.area + xy);
+                if (l == layer or w.known(next, cost)) continue;
+                if (w.nearOwnVia(net, xy)) break;
+                if (s.routable[l] or w.labelOf(next) != null) try w.reach(pieces, source, next, cost, @intCast(via + layer), via_size, estimate);
+            }
+        }
+        return null;
+    }
+
+    /// Has the search already found a way to this node that is as cheap?
+    fn known(w: *Worker, node: u32, cost: f32) bool {
+        const a = w.at[node];
+        return a.seen == w.search and cost >= a.cost - 1e-5;
+    }
+
+    fn reach(w: *Worker, pieces: []const Piece, source: u16, node: u32, cost: f32, from: u8, size: Size, estimate: bool) !void {
+        const r = w.r;
+        if (w.known(node, cost)) return;
+        w.at[node] = .{ .cost = cost, .seen = w.search, .from = from, .size = size };
+        try w.queue.push(r.gpa, .{ .f = cost + if (estimate) w.toGo(pieces, source, node) else 0, .cost = cost, .node = node });
+    }
+
+    /// Lower bound on the cost from a node to the nearest other piece.
+    fn toGo(w: *Worker, pieces: []const Piece, source: u16, node: u32) f32 {
+        const r = w.r;
+        const i = node % r.s.area;
+        const x: i32 = @intCast(i % r.s.w);
+        const y: i32 = @intCast(i / r.s.w);
+        const here = layerBit(node / r.s.area);
+        var best: f32 = std.math.inf(f32);
+        for (pieces, 0..) |p, k| {
+            if (k == source or p.nodes.items.len == 0) continue;
+            const a: f32 = @floatFromInt(@max(p.box.x0 - x, x - p.box.x1, 0));
+            const b: f32 = @floatFromInt(@max(p.box.y0 - y, y - p.box.y1, 0));
+            // A piece that has nothing on this layer costs at least one via.
+            const vias: f32 = if (p.box.layers & here == 0) r.s.config.via_cost else 0;
+            best = @min(best, (@max(a, b) + (std.math.sqrt2 - 1) * @min(a, b)) * @as(f32, @floatCast(r.s.grid)) + vias);
+        }
+        return best;
+    }
+
+    /// Two drill holes of one net still need a gap between them.
+    fn nearOwnVia(w: *Worker, net: u16, xy: u32) bool {
+        const r = w.r;
+        const gap = r.s.board.classOf(net).drill + r.s.board.rules.hole_to_hole;
+        const p = r.s.point(xy);
+        for (r.nets[net].vias.items) |v| if (r.s.point(v).sub(p).len() < gap) return true;
+        return false;
+    }
+
+    fn trace(w: *Worker, end: u32) !Link {
+        const r = w.r;
+        var nodes: std.ArrayList(u32) = .empty;
+        var sizes: std.ArrayList(Size) = .empty;
+        var node = end;
+        while (true) {
+            try nodes.append(w.arena.allocator(), node);
+            try sizes.append(w.arena.allocator(), w.at[node].size);
+            const from = w.at[node].from;
+            if (from == start) break;
+            node = if (from >= via)
+                (from - via) * r.s.area + node % r.s.area
+            else
+                @intCast(@as(i64, node) - dy[from] * @as(i64, r.s.w) - dx[from]);
+        }
+        std.mem.reverse(u32, nodes.items);
+        std.mem.reverse(Size, sizes.items);
+        return .{ .nodes = nodes.items, .size = sizes.items };
+    }
+};
+
+/// `threads` only changes the speed, never the result.
+pub fn init(gpa: std.mem.Allocator, arena: std.mem.Allocator, s: *const Space, seed: u64, threads: usize) !*Router {
     const nodes = s.area * s.board.layers.len;
-    var r: Router = .{
+    const r = try arena.create(Router);
+    r.* = .{
         .gpa = gpa,
         .arena = arena,
         .s = s,
         .rng = .init(seed),
         .nets = try arena.alloc(Net, s.board.nets.len),
         .users = try arena.alloc([]u8, s.kinds.len),
-        .history = try arena.alloc([]f32, s.kinds.len),
-        .marks = try arena.alloc([]u32, s.kinds.len),
+        .history = try arena.alloc([]u16, s.kinds.len),
         .clash_cost = s.config.clash_cost,
-        .at = try arena.alloc(State, nodes),
-        .label = try arena.alloc(Label, nodes),
+        .workers = try arena.alloc(Worker, @max(1, threads)),
+        .kept = .init(gpa),
+        .marks = try pages.zeroed(bool, nodes),
     };
-    for (r.users, r.history, r.marks, s.own) |*u, *h, *m, o| {
-        u.* = try arena.alloc(u8, o.len);
-        h.* = try arena.alloc(f32, o.len);
-        m.* = try arena.alloc(u32, o.len);
-        @memset(u.*, 0);
-        @memset(h.*, 0);
-        @memset(m.*, 0);
+    for (r.users, r.history, s.own) |*u, *h, o| {
+        u.* = try pages.zeroed(u8, o.len);
+        h.* = try pages.zeroed(u16, o.len);
     }
-    @memset(r.at, .{ .cost = 0, .seen = 0, .from = start });
-    @memset(r.label, .{ .of = 0, .piece = 0 });
-    for (r.nets, s.skip, s.terminals) |*n, skip, terms| n.* = .{ .active = terms.len > 1 and !skip };
+    for (r.workers) |*w| w.* = .{
+        .r = r,
+        .arena = .init(gpa),
+        .at = try pages.zeroed(State, nodes),
+        .label = try pages.zeroed(Label, nodes),
+        .avoid = try arena.alloc([]bool, s.kinds.len),
+    };
+    for (r.workers) |*w| for (w.avoid, s.own) |*x, o| {
+        x.* = try pages.zeroed(bool, o.len);
+    };
+    for (r.nets, s.skip, s.terminals) |*n, skip, terms| {
+        n.* = .{ .active = terms.len > 1 and !skip };
+        for (terms, 0..) |t, i| {
+            const b = r.bounds(t.nodes);
+            n.box = if (i == 0) b else n.box.with(b);
+        }
+    }
     for (s.pours, 0..) |p, i| r.nets[p.net].pour = i;
+    for (r.nets, s.mate, 0..) |*n, mate, i| {
+        const both = n.active and mate != 0 and r.nets[mate].active;
+        if (both and mate < i) continue;
+        n.unit = try arena.dupe(u16, if (both) &.{ @intCast(i), mate } else &.{@intCast(i)});
+        if (both) n.box = n.box.with(r.nets[mate].box);
+    }
     return r;
 }
 
 pub fn deinit(r: *Router) void {
-    r.queue.deinit(r.gpa);
+    for (r.workers) |*w| {
+        w.queue.deinit(r.gpa);
+        w.arena.deinit();
+        pages.free(State, w.at);
+        pages.free(Label, w.label);
+        for (w.avoid) |x| pages.free(bool, x);
+        w.avoided.deinit(r.gpa);
+        w.strokes.deinit(r.gpa);
+    }
+    for (r.users, r.history) |u, h| {
+        pages.free(u8, u);
+        pages.free(u16, h);
+    }
+    pages.free(bool, r.marks);
     for (r.nets) |*n| n.spots.deinit(r.gpa);
+    r.strokes.deinit(r.gpa);
+    r.points.deinit(r.gpa);
+    r.kept.deinit();
+}
+
+/// Routes ripped-up nets on all threads. None of them sees the others' new paths.
+fn routeAll(r: *Router, nets: []const u16, alone: bool) !void {
+    var job: Job = .{ .r = r, .nets = nets, .alone = alone };
+    var threads: [64]std.Thread = undefined;
+    var n: usize = 0;
+    while (n + 1 < @min(r.workers.len, nets.len, threads.len + 1)) : (n += 1)
+        threads[n] = std.Thread.spawn(.{}, Job.work, .{ &job, &r.workers[n + 1] }) catch break;
+    job.work(&r.workers[0]);
+    for (threads[0..n]) |t| t.join();
+    if (job.failed.load(.monotonic)) return error.OutOfMemory;
+}
+const Job = struct {
+    r: *Router,
+    nets: []const u16,
+    /// Route the nets of a pair one by one.
+    alone: bool,
+    next: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn work(j: *Job, w: *Worker) void {
+        while (true) {
+            const i = j.next.fetchAdd(1, .monotonic);
+            if (i >= j.nets.len) return;
+            // Running out of memory is all that can go wrong.
+            (if (j.alone) w.route(j.nets[i]) else w.routeUnit(j.nets[i])) catch j.failed.store(true, .monotonic);
+        }
+    }
+};
+
+/// Takes the next nets to route side by side from the front of `todo`, preferably some
+/// that are far apart, as they can't see each other's new paths.
+fn takeBatch(r: *Router, todo: *std.ArrayList(u16), size: usize, only_clashing: bool, out: *std.ArrayList(u16)) !void {
+    out.clearRetainingCapacity();
+    for ([_]bool{ true, false }) |apart| {
+        var i: usize = 0;
+        while (i < @min(todo.items.len, 8 * size) and out.items.len < size) {
+            const net = todo.items[i];
+            const n = &r.nets[net];
+            if (only_clashing and n.routed and (n.pour == null or r.strict) and !r.clashes(net, false)) {
+                _ = todo.orderedRemove(i);
+                continue;
+            }
+            for (out.items) |o| {
+                if (apart and r.nets[o].box.overlaps(n.box)) break;
+            } else {
+                try out.append(r.gpa, todo.orderedRemove(i));
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Reroutes nets a batch at a time. Stops early when `stop` says so.
+fn reroute(r: *Router, nets: []const u16, only_clashing: bool, size: usize, stop: ?*const fn (Stop) bool) !void {
+    var todo: std.ArrayList(u16) = .empty;
+    defer todo.deinit(r.gpa);
+    try todo.appendSlice(r.gpa, nets);
+    var batch: std.ArrayList(u16) = .empty;
+    defer batch.deinit(r.gpa);
+    while (true) {
+        if (stop) |f| if (r.stop) |s| if (f(s)) return;
+        try r.takeBatch(&todo, size, only_clashing, &batch);
+        if (batch.items.len == 0) return;
+        for (batch.items) |net| r.ripUp(net);
+        try r.routeAll(batch.items, false);
+        for (batch.items) |net| {
+            try r.occupy(net);
+            // Two nets of the batch may have taken the same place.
+            if (!r.strict or !r.clashes(net, false)) continue;
+            r.ripUp(net);
+            try todo.insert(r.gpa, 0, net);
+        }
+    }
+}
+
+/// How many nets to route side by side out of `count`. When few are left they are mostly
+/// in each other's way, so they need to see where the others went.
+fn batchSize(r: *Router, count: usize) usize {
+    return std.math.clamp(count / 8, 1, r.s.config.batch);
+}
+
+/// Copies the links in use to one place and frees all others.
+fn tidy(r: *Router) !void {
+    var arena: std.heap.ArenaAllocator = .init(r.gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    for (r.nets) |*n| {
+        n.links = .fromOwnedSlice(try copyLinks(a, n.links.items));
+        n.gaps = .fromOwnedSlice(try a.dupe(u32, n.gaps.items));
+        n.vias = .empty;
+        if (n.wire) |*x| x.* = try copyWire(a, x.*);
+    }
+    r.kept.deinit();
+    r.kept = arena;
+    for (r.workers) |*w| _ = w.arena.reset(.free_all);
+}
+fn copyLinks(a: std.mem.Allocator, links: []const Link) ![]Link {
+    const out = try a.dupe(Link, links);
+    for (out) |*l| l.* = .{ .nodes = try a.dupe(u32, l.nodes), .size = try a.dupe(Size, l.size) };
+    return out;
+}
+
+fn copyWire(a: std.mem.Allocator, x: Wire) !Wire {
+    var out = x;
+    out.pts = try a.dupe(Point, x.pts);
+    out.centre = try a.dupe(u32, x.centre);
+    return out;
 }
 
 /// Nets that can't be connected even while no other net is in the way.
 pub fn unroutable(r: *Router) ![]const u16 {
-    var out: std.ArrayList(u16) = .empty;
-    for (r.nets, 0..) |*n, i| if (n.active and n.pour == null) {
-        try r.route(@intCast(i));
-        if (n.gaps.items.len > 0) try out.append(r.arena, @intCast(i));
-        r.ripUp(@intCast(i));
-    };
-    return out.items;
+    var nets: std.ArrayList(u16) = .empty;
+    for (r.nets, 0..) |n, i| if (n.active and n.pour == null) try nets.append(r.arena, @intCast(i));
+    try r.routeAll(nets.items, true);
+    var count: usize = 0;
+    for (nets.items) |net| {
+        if (r.nets[net].gaps.items.len > 0) {
+            nets.items[count] = net;
+            count += 1;
+        }
+        r.ripUpOne(net);
+    }
+    return nets.items[0..count];
 }
 
 pub fn run(r: *Router) !Result {
     var order: std.ArrayList(u16) = .empty;
-    for (r.nets, 0..) |n, i| if (n.active) try order.append(r.arena, @intCast(i));
+    var pours: std.ArrayList(u16) = .empty;
+    for (r.nets, 0..) |n, i| if (n.active and n.unit.len > 0) {
+        try order.append(r.arena, @intCast(i));
+        if (n.pour != null) try pours.append(r.arena, @intCast(i));
+    };
     const random = r.rng.random();
 
     var round: u32 = 0;
+    var left = order.items.len;
     while (round < r.s.config.max_rounds) {
         random.shuffle(u16, order.items);
-        for (order.items) |net| {
-            if (round > 0 and r.nets[net].pour == null and !r.clashes(net, false)) continue;
-            r.ripUp(net);
-            try r.route(net);
-        }
+        try r.reroute(order.items, round > 0, r.batchSize(left), Stop.negotiation);
+        try r.tidy();
         round += 1;
         var clashing: u32 = 0;
         for (order.items) |net| if (r.clashes(net, true)) {
@@ -172,41 +1091,30 @@ pub fn run(r: *Router) !Result {
                 std.debug.print("    no way to {s} at {d:.2}, {d:.2}\n", .{ info.name, p.x, p.y });
             };
         }
+        if (r.stop) |s| if (s.negotiation()) break;
         if (clashing == 0) break;
+        left = clashing;
         r.clash_cost = @min(1000, r.clash_cost * r.s.config.clash_growth);
     }
 
     // From here on nothing may clash. Nets that still do get one last try.
     r.strict = true;
-    for (order.items) |net| if (r.clashes(net, false)) {
-        r.ripUp(net);
-        try r.route(net);
-    };
-    for (order.items) |net| if (r.nets[net].pour != null) {
-        r.ripUp(net);
-        try r.route(net);
-    };
+    try r.reroute(order.items, true, r.batchSize(left), null);
+    // The other nets' tracks cut the pours up, and one pour's links may cut another.
+    try r.reroute(pours.items, false, 1, null);
 
     // Reroute each net with the others in place, as long as that helps.
     var best = try r.result(round);
+    if (r.show_progress) std.debug.print("  no clashes left: {d} connections missing\n", .{best.missing});
     var last = best;
     for (0..r.s.config.cleanup_passes) |_| {
+        if (r.stop) |s| if (s.cleanup()) break;
         random.shuffle(u16, order.items);
-        for ([_]bool{ false, true }) |pours| for (order.items) |net| {
-            const n = &r.nets[net];
-            if ((n.pour != null) != pours) continue;
-            const old = try r.arena.dupe(Link, n.links.items);
-            const old_gaps = try r.arena.dupe(u32, n.gaps.items);
-            const old_cost = r.netCost(old).cost;
-            r.ripUp(net);
-            try r.route(net);
-            // A pour's old links may no longer join its islands, so they can't come back.
-            if (!pours and (n.gaps.items.len > old_gaps.len or (n.gaps.items.len == old_gaps.len and r.netCost(n.links.items).cost > old_cost))) {
-                r.ripUp(net);
-                try r.restore(net, old, old_gaps);
-            }
-        };
+        try r.cleanUp(order.items);
+        try r.reroute(pours.items, false, 1, null);
+        try r.tidy();
         const now = try r.result(round);
+        if (r.show_progress) std.debug.print("  clean-up: {d} connections missing, cost {d:.1}\n", .{ now.missing, now.cost });
         if (now.betterThan(best)) best = now;
         if (!now.betterThan(last)) break;
         last = now;
@@ -214,23 +1122,111 @@ pub fn run(r: *Router) !Result {
     return best;
 }
 
+/// Can the net have copper there at all, and now if clashes are forbidden?
+fn isOpen(r: *Router, kind: usize, net: u16, i: u32) bool {
+    const o = r.s.own[kind][i];
+    return (o == 0 or o == net) and !(r.strict and r.users[kind][i] > 0);
+}
+
+/// The paths of a net or pair from before it was rerouted.
+const Old = struct {
+    links: [2][]const Link = @splat(&.{}),
+    gaps: [2][]const u32 = @splat(&.{}),
+    wires: [2]?Wire = @splat(null),
+    missing: usize = 0,
+    cost: f64 = 0,
+};
+fn old(r: *Router, net: u16) Old {
+    var out: Old = .{};
+    for (r.nets[net].unit, 0..) |m, i| {
+        const n = r.nets[m];
+        out.links[i] = n.links.items;
+        out.gaps[i] = n.gaps.items;
+        out.wires[i] = n.wire;
+        out.missing += n.gaps.items.len;
+        out.cost += r.netCost(m, n.links.items, n.wire).cost;
+    }
+    return out;
+}
+
+/// Reroutes every net without a pour and keeps the new path if it is no worse.
+fn cleanUp(r: *Router, nets: []const u16) !void {
+    var todo: std.ArrayList(u16) = .empty;
+    defer todo.deinit(r.gpa);
+    for (nets) |net| if (r.nets[net].pour == null) try todo.append(r.gpa, net);
+    var batch: std.ArrayList(u16) = .empty;
+    defer batch.deinit(r.gpa);
+    var olds: std.ArrayList(Old) = .empty;
+    defer olds.deinit(r.gpa);
+    const size = r.batchSize(todo.items.len);
+    while (true) {
+        if (r.stop) |s| if (s.cleanup()) return;
+        try r.takeBatch(&todo, size, false, &batch);
+        if (batch.items.len == 0) return;
+        olds.clearRetainingCapacity();
+        for (batch.items) |net| {
+            try olds.append(r.gpa, r.old(net));
+            r.ripUp(net);
+        }
+        try r.routeAll(batch.items, false);
+        for (batch.items, olds.items) |net, before| {
+            if (r.worse(net, before)) try r.restore(net, before) else try r.occupy(net);
+        }
+        for (batch.items) |net| {
+            if (batch.items.len == 1 or !r.clashes(net, false)) continue;
+            // Nets of the batch got in each other's way: go back and do them in turn.
+            for (batch.items) |b| r.ripUp(b);
+            for (batch.items, olds.items) |b, before| try r.restore(b, before);
+            for (batch.items, olds.items) |b, before| {
+                r.ripUp(b);
+                try r.workers[0].routeUnit(b);
+                if (r.worse(b, before)) try r.restore(b, before) else try r.occupy(b);
+            }
+            break;
+        }
+    }
+}
+fn worse(r: *Router, net: u16, before: Old) bool {
+    const now = r.old(net);
+    return if (now.missing != before.missing) now.missing > before.missing else now.cost > before.cost;
+}
+
 fn result(r: *Router, rounds: u32) !Result {
     const links = try r.arena.alloc([]const Link, r.nets.len);
     const gaps = try r.arena.alloc([]const u32, r.nets.len);
-    var out: Result = .{ .links = links, .gaps = gaps, .missing = 0, .cost = 0, .vias = 0, .length_mm = 0, .rounds = rounds };
-    for (r.nets, links, gaps) |n, *l, *gap| {
+    const wires = try r.arena.alloc(?Wire, r.nets.len);
+    var out: Result = .{ .links = links, .wires = wires, .gaps = gaps, .missing = 0, .cost = 0, .vias = 0, .length_mm = 0, .rounds = rounds };
+    var in_pairs: f64 = 0;
+    var side_by_side: f64 = 0;
+    for (r.nets, links, gaps, wires, 0..) |n, *l, *gap, *wire, i| {
         gap.* = try r.arena.dupe(u32, n.gaps.items);
-        l.* = try r.arena.dupe(Link, n.links.items);
-        const c = r.netCost(l.*);
+        l.* = try copyLinks(r.arena, n.links.items);
+        wire.* = if (n.wire) |x| try copyWire(r.arena, x) else null;
+        const c = r.netCost(@intCast(i), l.*, n.wire);
+        if (r.isPaired(@intCast(i))) {
+            in_pairs += c.length;
+            side_by_side += c.wire;
+            if (n.unit.len > 0) {
+                out.pairs += 1;
+                out.coupled += @intFromBool(n.wire != null);
+            }
+        }
         out.missing += gap.len;
         out.cost += c.cost;
         out.vias += c.vias;
         out.length_mm += c.length;
     }
+    if (in_pairs > 0) out.coupled_share = side_by_side / in_pairs;
     return out;
 }
 
-fn netCost(r: *Router, links: []const Link) struct { cost: f64, vias: u32, length: f64 } {
+fn isPaired(r: *Router, net: u16) bool {
+    return r.nets[net].unit.len != 1 and r.nets[net].active;
+}
+
+/// `length` includes the `wire`.
+fn netCost(r: *Router, net: u16, links: []const Link, wire: ?Wire) struct { cost: f64, vias: u32, length: f64, wire: f64 } {
+    const apart: f64 = if (r.isPaired(net)) r.s.config.pair_split_cost else 1;
     var cost: f64 = 0;
     var vias: u32 = 0;
     var length: f64 = 0;
@@ -241,10 +1237,15 @@ fn netCost(r: *Router, links: []const Link) struct { cost: f64, vias: u32, lengt
         } else {
             const d = r.s.point(a).sub(r.s.point(b)).len();
             length += d;
-            cost += d * r.s.layer_cost[a / r.s.area] * r.factor(size);
+            cost += d * r.s.layer_cost[a / r.s.area] * r.factor(size) * apart;
         }
     };
-    return .{ .cost = cost, .vias = vias, .length = length };
+    var beside: f64 = 0;
+    if (wire) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |a, b| {
+        beside += a.sub(b).len();
+    };
+    if (wire) |x| cost += beside * r.s.layer_cost[x.layer];
+    return .{ .cost = cost, .vias = vias, .length = length + beside, .wire = beside };
 }
 
 /// Price of copper of this size, relative to full size.
@@ -256,25 +1257,51 @@ fn factor(r: *Router, size: Size) f32 {
     };
 }
 
+/// These work on both nets of a pair, given its first.
 fn ripUp(r: *Router, net: u16) void {
-    const n = &r.nets[net];
-    for (n.spots.items) |p| r.users[p.kind][p.index] -= 1;
-    n.spots.clearRetainingCapacity();
-    n.links.clearRetainingCapacity();
-    n.vias.clearRetainingCapacity();
-    n.gaps.clearRetainingCapacity();
+    for (r.nets[net].unit) |m| r.ripUpOne(m);
+}
+fn occupy(r: *Router, net: u16) !void {
+    for (r.nets[net].unit) |m| try r.occupyOne(m);
+}
+fn clashes(r: *Router, net: u16, raise: bool) bool {
+    var found = false;
+    for (r.nets[net].unit) |m| {
+        if (r.clashesOne(m, raise)) found = true;
+        if (found and !raise) return true;
+    }
+    return found;
 }
 
-fn restore(r: *Router, net: u16, links: []const Link, gaps: []const u32) !void {
+fn ripUpOne(r: *Router, net: u16) void {
     const n = &r.nets[net];
-    try n.links.appendSlice(r.arena, links);
-    try n.gaps.appendSlice(r.arena, gaps);
+    for (n.spots.items) |p| for (r.users[p.kind][p.index..][0..p.len]) |*u| {
+        u.* -= 1;
+    };
+    n.spots.clearRetainingCapacity();
+    n.links = .empty;
+    n.vias = .empty;
+    n.gaps = .empty;
+    n.wire = null;
+    n.routed = false;
+}
+
+/// Puts back links that are still in memory, so not from before the last `tidy`.
+fn restore(r: *Router, net: u16, before: Old) !void {
+    const a = r.kept.allocator();
+    for (r.nets[net].unit, 0..) |m, i| {
+        const n = &r.nets[m];
+        n.links = .fromOwnedSlice(try a.dupe(Link, before.links[i]));
+        n.gaps = .fromOwnedSlice(try a.dupe(u32, before.gaps[i]));
+        n.wire = before.wires[i];
+        n.routed = true;
+    }
     try r.occupy(net);
 }
 
 /// Is any of the net's copper where another net keeps it away? `raise` makes those
 /// places dearer for good.
-fn clashes(r: *Router, net: u16, raise: bool) bool {
+fn clashesOne(r: *Router, net: u16, raise: bool) bool {
     const class = r.s.board.nets[net].class;
     var found = false;
     for (r.nets[net].links.items) |link| for (link.nodes, 0..) |node, i| {
@@ -284,27 +1311,43 @@ fn clashes(r: *Router, net: u16, raise: bool) bool {
         var size: Size = .narrow;
         if (before) size = link.size[i];
         if (after and @backingInt(link.size[i + 1]) < @backingInt(size)) size = link.size[i + 1];
-        const tk = r.s.trackKind(class, size);
-        // The net itself counts as one user of its own path.
-        if (r.users[tk][node] > 1) {
+        const tk = r.s.trackKind(net, size);
+        if (r.isTaken(net, tk, node)) {
             found = true;
-            if (raise) r.history[tk][node] += r.s.config.history_cost;
+            if (raise) r.history[tk][node] +|= 1;
         }
         const xy = node % r.s.area;
         const vk = if (link.size[i] == .narrow) r.s.small_kind[class] else r.s.via_kind[class];
-        if (i > 0 and link.nodes[i - 1] % r.s.area == xy and r.users[vk][xy] > 1) {
+        if (i > 0 and link.nodes[i - 1] % r.s.area == xy and r.isTaken(net, vk, xy)) {
             found = true;
-            if (raise) r.history[vk][xy] += r.s.config.history_cost * 10;
+            if (raise) r.history[vk][xy] +|= 10;
         }
+    };
+    const n = &r.nets[net];
+    if (n.wire) |wire| if (n.unit.len > 0) for (wire.centre) |node| if (r.isTaken(net, r.s.pair_kind[class], node)) {
+        found = true;
+        if (raise) r.history[r.s.pair_kind[class]][node] +|= 1;
     };
     return found;
 }
+/// Does another net keep this place? The net itself counts as one user of its own path. The
+/// other net of a pair was there when the path was chosen, so it is not in the way.
+fn isTaken(r: *Router, net: u16, kind: usize, index: u32) bool {
+    const users = r.users[kind][index];
+    if (users <= 1) return false;
+    if (!r.isPaired(net)) return true;
+    for (r.nets[r.s.mate[net]].spots.items) |p| {
+        if (p.kind == kind and index >= p.index and index - p.index < p.len) return users > 2;
+    }
+    return true;
+}
 
-/// Marks where the net's new tracks and vias keep other nets away.
-fn occupy(r: *Router, net: u16) !void {
+/// All of the net's new tracks and vias.
+fn strokesOf(r: *Router, net: u16, out: *std.ArrayList(Stroke)) !void {
     const s = r.s;
-    const class = s.board.classOf(net);
-    r.mark += 1;
+    out.clearRetainingCapacity();
+    if (r.nets[net].wire) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |a, b|
+        try out.append(r.gpa, .{ .pts = .{ a, b }, .half = x.width / 2, .layer = x.layer });
     for (r.nets[net].links.items) |link| {
         var i: usize = 0;
         const nodes = link.nodes;
@@ -312,110 +1355,66 @@ fn occupy(r: *Router, net: u16) !void {
             const a = s.point(nodes[i]);
             if (nodes[i] % s.area == nodes[i + 1] % s.area) {
                 const v = s.viaKind(net, link.size[i + 1]);
-                try r.keepAway(net, null, .{ .pts = &.{a} }, v.r, class.clearance, v.drill_r);
+                try out.append(r.gpa, .{ .pts = .{ a, a }, .half = v.r, .drill_r = v.drill_r, .layer = null });
                 i += 1;
                 continue;
             }
             const j = link.runEnd(i, s.area);
-            try r.keepAway(net, nodes[i] / s.area, .{ .pts = &.{ a, s.point(nodes[j]) } }, s.width(net, link.size[j]) / 2, class.clearance, 0);
+            try out.append(r.gpa, .{ .pts = .{ a, s.point(nodes[j]) }, .half = s.width(net, link.size[j]) / 2, .layer = nodes[i] / s.area });
             i = j;
         }
     }
 }
-fn keepAway(r: *Router, net: u16, layer: ?u32, line: Shape, half: f64, clearance: f64, drill_r: f64) !void {
+
+/// Marks where the net's new tracks and vias keep other nets away.
+fn occupyOne(r: *Router, net: u16) !void {
     const s = r.s;
+    const class = s.board.classOf(net);
+    try r.strokesOf(net, &r.strokes);
+    const spots = &r.nets[net].spots;
     for (s.kinds, 0..) |kind, k| {
-        var it = s.near(line, s.reachFrom(kind, half, clearance, drill_r));
-        while (it.next()) |i| {
-            const first: u32 = if (kind.what == .via) 0 else layer orelse 0;
-            const last: u32 = if (kind.what == .via) 0 else layer orelse @intCast(s.board.layers.len - 1);
-            for (first..last + 1) |l| {
-                const index: u32 = @intCast(l * s.area + i);
-                if (r.marks[k][index] == r.mark) continue;
-                r.marks[k][index] = r.mark;
-                r.users[k][index] +|= 1;
-                try r.nets[net].spots.append(r.gpa, .{ .kind = @intCast(k), .index = index });
+        const first = spots.items.len;
+        for (r.strokes.items) |*stroke| {
+            r.points.clearRetainingCapacity();
+            const layers = stroke.layersFor(kind);
+            if (layers.count() == 0) continue;
+            var it = s.near(stroke.shape(), s.reachFrom(kind, stroke.half, class.clearance, stroke.drill_r));
+            while (it.next()) |i| try r.points.append(r.gpa, i);
+            if (kind.what == .via) {
+                try r.mark(spots, first, @intCast(k), 0);
+            } else {
+                var l = layers.iterator(.{});
+                while (l.next()) |layer| try r.mark(spots, first, @intCast(k), @intCast(layer * s.area));
             }
         }
+        for (spots.items[first..]) |p| @memset(r.marks[p.index..][0..p.len], false);
+    }
+}
+fn mark(r: *Router, spots: *std.ArrayList(Spot), first: usize, kind: u16, offset: u32) !void {
+    for (r.points.items) |i| {
+        const index = offset + i;
+        if (r.marks[index]) continue;
+        r.marks[index] = true;
+        r.users[kind][index] += 1;
+        if (spots.items.len > first) {
+            const end = &spots.items[spots.items.len - 1];
+            if (end.index + end.len == index and end.len < std.math.maxInt(u16)) {
+                end.len += 1;
+                continue;
+            }
+        }
+        try spots.append(r.gpa, .{ .index = index, .len = 1, .kind = kind });
     }
 }
 
 const Piece = struct { nodes: std.ArrayList(u32), box: Bounds };
 
-/// Joins all copper of one net. The net must have been ripped up.
-fn route(r: *Router, net: u16) !void {
-    var temp: std.heap.ArenaAllocator = .init(r.gpa);
-    defer temp.deinit();
-    const a = temp.allocator();
-    const n = &r.nets[net];
+const Width = struct { kind: usize, size: Size, own: []const u16, users: []const u8, history: []const u16, factor: f32 };
 
-    var pieces: std.ArrayList(Piece) = .empty;
-    r.labels += 1;
-    for (r.s.terminals[net]) |t| {
-        if (n.pour) |p| {
-            if (r.labelOf(t.nodes[0]) != null) continue; // the pour already joins it to another
-            try pieces.append(a, try r.flood(a, r.s.pours[p], t.nodes, @intCast(pieces.items.len)));
-        } else {
-            var piece: Piece = .{ .nodes = .empty, .box = undefined };
-            try piece.nodes.appendSlice(a, t.nodes);
-            for (t.nodes) |node| r.setLabel(node, @intCast(pieces.items.len));
-            piece.box = r.bounds(t.nodes);
-            try pieces.append(a, piece);
-        }
-    }
-
-    var left = pieces.items.len;
-    var current: usize = 0;
-    while (left > 1) {
-        // Link small islands to big ones; grow other nets outward from one pad.
-        if (n.pour != null or pieces.items[current].nodes.items.len == 0) {
-            var least: usize = std.math.maxInt(usize);
-            for (pieces.items, 0..) |p, i| if (p.nodes.items.len > 0 and p.nodes.items.len < least) {
-                least = p.nodes.items.len;
-                current = i;
-            };
-        }
-        left -= 1;
-        const link = try r.findPath(net, pieces.items, @intCast(current)) orelse {
-            try n.gaps.append(r.arena, pieces.items[current].nodes.items[0]);
-            for (pieces.items[current].nodes.items) |node| r.label[node].of = 0;
-            pieces.items[current].nodes = .empty;
-            continue;
-        };
-        try n.links.append(r.arena, link);
-        for (link.nodes[0 .. link.nodes.len - 1], link.nodes[1..]) |b, c| {
-            if (b % r.s.area == c % r.s.area) try n.vias.append(r.arena, b % r.s.area);
-        }
-        const hit = r.labelOf(link.nodes[link.nodes.len - 1]).?;
-        const keep = if (pieces.items[hit].nodes.items.len > pieces.items[current].nodes.items.len) hit else current;
-        const gone = if (keep == hit) current else hit;
-        const into = &pieces.items[keep];
-        for ([_][]const u32{ link.nodes, pieces.items[gone].nodes.items }) |nodes| for (nodes) |node| {
-            if (r.labelOf(node) == @as(u16, @intCast(keep))) continue;
-            r.setLabel(node, @intCast(keep));
-            try into.nodes.append(a, node);
-        };
-        for ([_]Bounds{ pieces.items[gone].box, r.bounds(link.nodes) }) |b| into.box = .{
-            .x0 = @min(into.box.x0, b.x0),
-            .y0 = @min(into.box.y0, b.y0),
-            .x1 = @max(into.box.x1, b.x1),
-            .y1 = @max(into.box.y1, b.y1),
-            .layers = into.box.layers | b.layers,
-        };
-        pieces.items[gone].nodes = .empty;
-        current = keep;
-    }
-    try r.occupy(net);
-}
-
-const Width = struct { kind: usize, size: Size, own: []const u16, users: []const u8, history: []const f32, factor: f32 };
-
-fn labelOf(r: *Router, node: u32) ?u16 {
-    const l = r.label[node];
-    return if (l.of == r.labels) l.piece else null;
-}
-fn setLabel(r: *Router, node: u32, l: u16) void {
-    r.label[node] = .{ .of = r.labels, .piece = l };
+fn middle(r: *Router, nodes: []const u32) Point {
+    const b = r.bounds(nodes);
+    const p = r.s.point(@as(u32, @intCast(b.y0)) * r.s.w + @as(u32, @intCast(b.x0)));
+    return .{ .x = p.x + @as(f64, @floatFromInt(b.x1 - b.x0)) * r.s.grid / 2, .y = p.y + @as(f64, @floatFromInt(b.y1 - b.y0)) * r.s.grid / 2 };
 }
 fn bounds(r: *Router, nodes: []const u32) Bounds {
     var b: Bounds = .{ .x0 = std.math.maxInt(i32), .y0 = std.math.maxInt(i32), .x1 = 0, .y1 = 0, .layers = 0 };
@@ -427,201 +1426,6 @@ fn bounds(r: *Router, nodes: []const u32) Bounds {
     }
     return b;
 }
-
-/// Everything the pour joins to `seeds`, with the other nets' tracks where they are now.
-fn flood(r: *Router, a: std.mem.Allocator, pour: Space.Pour, seeds: []const u32, l: u16) !Piece {
-    const s = r.s;
-    // Only the distance estimate uses the box, and pours search without one.
-    var piece: Piece = .{ .nodes = .empty, .box = .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0, .layers = 0 } };
-    for (seeds) |node| if (r.labelOf(node) == null) {
-        r.setLabel(node, l);
-        try piece.nodes.append(a, node);
-    };
-    const opened = try a.alloc(bool, s.terminals[pour.net].len);
-    @memset(opened, false);
-    var i: usize = 0;
-    while (i < piece.nodes.items.len) : (i += 1) {
-        const node = piece.nodes.items[i];
-        for ([_]i64{ 1, -1, s.w, -@as(i64, s.w) }) |d| {
-            const next: u32 = @intCast(std.math.clamp(@as(i64, node) + d, 0, @as(i64, @intCast(pour.cells.len - 1))));
-            if (r.labelOf(next) != null) continue;
-            switch (pour.cells[next]) {
-                .none => continue,
-                .pad => {},
-                .pour => if (r.users[pour.kind][next] > 0) continue,
-            }
-            r.setLabel(next, l);
-            try piece.nodes.append(a, next);
-        }
-        // Reaching a plated hole gives access to the other layers.
-        const t = pour.terminal[node];
-        if (t == 0 or opened[t - 1]) continue;
-        opened[t - 1] = true;
-        for (s.terminals[pour.net][t - 1].nodes) |other| if (r.labelOf(other) == null) {
-            r.setLabel(other, l);
-            try piece.nodes.append(a, other);
-        };
-    }
-    return piece;
-}
-
-/// Cheapest path from piece `source` to any other piece (A*).
-fn findPath(r: *Router, net: u16, pieces: []const Piece, source: u16) !?Link {
-    const s = r.s;
-    const class = s.board.nets[net].class;
-    // The widths to choose from, without repeats.
-    var widths: [3]Width = undefined;
-    var count: usize = 0;
-    for (std.enums.values(Size)) |size| {
-        const k = s.trackKind(class, size);
-        for (widths[0..count]) |w| {
-            if (w.kind == k) break;
-        } else {
-            widths[count] = .{ .kind = k, .size = size, .own = s.own[k], .users = r.users[k], .history = r.history[k], .factor = r.factor(size) };
-            count += 1;
-        }
-    }
-    const vk = s.via_kind[class];
-    const nk = s.neck_kind[class];
-    const own_neck = s.own[nk];
-    const sk = s.small_kind[class];
-    const own_via = s.own[vk];
-    const own_small = s.own[sk];
-    const g: f32 = @floatCast(s.grid);
-    const estimate = r.nets[net].pour == null;
-    r.search += 1;
-    r.queue.clearRetainingCapacity();
-    for (pieces[source].nodes.items) |node| {
-        if (!s.routable[node / s.area] and r.nets[net].pour == null) continue;
-        if (own_neck[node] != 0 and own_neck[node] != net) continue;
-        if (r.strict and r.users[nk][node] > 0) continue;
-        if (r.at[node].seen == r.search) continue;
-        r.at[node] = .{ .cost = 0, .seen = r.search, .from = start };
-        try r.queue.push(r.gpa, .{ .f = if (estimate) r.toGo(pieces, source, node) else 0, .cost = 0, .node = node });
-    }
-    while (r.queue.pop()) |open| {
-        const node = open.node;
-        const base = r.at[node].cost;
-        if (open.cost > base) continue; // a cheaper way here was found since
-        if (r.labelOf(node)) |l| if (l != source) return try r.trace(node);
-
-        const layer = node / s.area;
-        const xy = node % s.area;
-        const from = r.at[node].from;
-        // A step needs room for its width at both ends.
-        var fits: [3]bool = undefined;
-        for (widths[0..count], fits[0..count]) |w, *f| f.* = (w.own[node] == 0 or w.own[node] == net) and !(r.strict and w.users[node] > 0);
-        if (s.routable[layer]) for (0..8) |d| {
-            // The border is always blocked, so a step never leaves the grid.
-            const next: u32 = @intCast(@as(i64, node) + dy[d] * @as(i64, s.w) + dx[d]);
-            const o = own_neck[next];
-            if (o != 0 and o != net) continue; // not even a narrow track fits
-            const len: f32 = if (d % 2 == 0) g else g * std.math.sqrt2;
-            var step = std.math.inf(f32);
-            var size: Size = .full;
-            for (widths[0..count], fits[0..count]) |w, fit| {
-                if (!fit or (w.own[next] != 0 and w.own[next] != net)) continue;
-                const users = w.users[next];
-                if (r.strict and users > 0) continue;
-                const c = len * (s.layer_cost[layer] * w.factor + w.history[next] + r.clash_cost * @as(f32, @floatFromInt(users)));
-                if (c < step) {
-                    step = c;
-                    size = w.size;
-                }
-            }
-            if (step == std.math.inf(f32)) continue;
-            var cost = base + step;
-            if (from < 8) {
-                const turn = @abs(@as(i32, @intCast(d)) - from);
-                const eighths = @min(turn, 8 - turn);
-                if (eighths > 2) continue;
-                cost += s.config.bend_cost * @as(f32, if (eighths == 2) 4 else @floatFromInt(eighths));
-            }
-            try r.reach(pieces, source, next, cost, @intCast(d), size, estimate);
-        };
-        if (from >= via and from != start) continue;
-        var hop = std.math.inf(f32);
-        var via_size: Size = .full;
-        for ([_]usize{ vk, sk }, [_][]const u16{ own_via, own_small }, [_]f32{ 1, s.config.neck_cost }) |k, o, price| {
-            if (o[xy] != 0 and o[xy] != net) continue;
-            const users = r.users[k][xy];
-            if (r.strict and users > 0) continue;
-            const c = s.config.via_cost * price + r.history[k][xy] + 10 * r.clash_cost * @as(f32, @floatFromInt(users));
-            if (c < hop) {
-                hop = c;
-                via_size = if (k == vk) .full else .narrow;
-            }
-            if (sk == vk) break;
-        }
-        if (hop == std.math.inf(f32)) continue;
-        const cost = base + hop;
-        for (0..s.board.layers.len) |l| {
-            const next: u32 = @intCast(l * s.area + xy);
-            if (l == layer or r.known(next, cost)) continue;
-            if (r.nearOwnVia(net, xy)) break;
-            if (s.routable[l] or r.labelOf(next) != null) try r.reach(pieces, source, next, cost, @intCast(via + layer), via_size, estimate);
-        }
-    }
-    return null;
-}
-
-/// Has the search already found a way to this node that is as cheap?
-fn known(r: *Router, node: u32, cost: f32) bool {
-    const a = r.at[node];
-    return a.seen == r.search and cost >= a.cost - 1e-5;
-}
-
-fn reach(r: *Router, pieces: []const Piece, source: u16, node: u32, cost: f32, from: u8, size: Size, estimate: bool) !void {
-    if (r.known(node, cost)) return;
-    r.at[node] = .{ .cost = cost, .seen = r.search, .from = from, .size = size };
-    try r.queue.push(r.gpa, .{ .f = cost + if (estimate) r.toGo(pieces, source, node) else 0, .cost = cost, .node = node });
-}
-
 fn layerBit(layer: u32) u32 {
     return @as(u32, 1) << @intCast(layer);
-}
-
-/// Lower bound on the cost from a node to the nearest other piece.
-fn toGo(r: *Router, pieces: []const Piece, source: u16, node: u32) f32 {
-    const i = node % r.s.area;
-    const x: i32 = @intCast(i % r.s.w);
-    const y: i32 = @intCast(i / r.s.w);
-    const here = layerBit(node / r.s.area);
-    var best: f32 = std.math.inf(f32);
-    for (pieces, 0..) |p, k| {
-        if (k == source or p.nodes.items.len == 0) continue;
-        const a: f32 = @floatFromInt(@max(p.box.x0 - x, x - p.box.x1, 0));
-        const b: f32 = @floatFromInt(@max(p.box.y0 - y, y - p.box.y1, 0));
-        // A piece that has nothing on this layer costs at least one via.
-        const vias: f32 = if (p.box.layers & here == 0) r.s.config.via_cost else 0;
-        best = @min(best, (@max(a, b) + (std.math.sqrt2 - 1) * @min(a, b)) * @as(f32, @floatCast(r.s.grid)) + vias);
-    }
-    return best;
-}
-
-/// Two drill holes of one net still need a gap between them.
-fn nearOwnVia(r: *Router, net: u16, xy: u32) bool {
-    const gap = r.s.board.classOf(net).drill + r.s.board.rules.hole_to_hole;
-    const p = r.s.point(xy);
-    for (r.nets[net].vias.items) |v| if (r.s.point(v).sub(p).len() < gap) return true;
-    return false;
-}
-
-fn trace(r: *Router, end: u32) !Link {
-    var nodes: std.ArrayList(u32) = .empty;
-    var sizes: std.ArrayList(Size) = .empty;
-    var node = end;
-    while (true) {
-        try nodes.append(r.arena, node);
-        try sizes.append(r.arena, r.at[node].size);
-        const from = r.at[node].from;
-        if (from == start) break;
-        node = if (from >= via)
-            (from - via) * r.s.area + node % r.s.area
-        else
-            @intCast(@as(i64, node) - dy[from] * @as(i64, r.s.w) - dx[from]);
-    }
-    std.mem.reverse(u32, nodes.items);
-    std.mem.reverse(Size, sizes.items);
-    return .{ .nodes = nodes.items, .size = sizes.items };
 }

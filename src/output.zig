@@ -4,6 +4,7 @@ const sexpr = @import("sexpr.zig");
 const Board = @import("Board.zig");
 const Space = @import("Space.zig");
 const Router = @import("Router.zig");
+const pair = @import("pair.zig");
 const Point = @import("geom.zig").Point;
 const Writer = std.Io.Writer;
 
@@ -27,7 +28,7 @@ pub fn strip(w: *Writer, source: []const u8, root: sexpr.Node) !usize {
 }
 
 /// Copies the board and adds the routed tracks and vias at the end.
-pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link) !void {
+pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wires: []const ?pair.Wire) !void {
     const b = s.board;
     const end = b.root.end - 1;
     var ids: std.Random.DefaultPrng = .init(std.hash.Wyhash.hash(0, b.source));
@@ -35,6 +36,9 @@ pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link) !v
     try w.writeByte('\n');
     for (links, 0..) |net_links, net| {
         const name = b.nets[net].name;
+        if (wires[net]) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |p, q| {
+            if (p.sub(q).len() > 1e-6) try segment(w, p, q, x.width, b.layers[x.layer].name, name, ids.random());
+        };
         for (net_links) |link| {
             const nodes = link.nodes;
             for ([_]u32{ nodes[0], nodes[nodes.len - 1] }) |node| if (s.stubs.get(node)) |to|

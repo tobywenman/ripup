@@ -15,6 +15,12 @@ const usage =
     \\
 ;
 
+/// Set by Ctrl-C or a request to end the program. A second one ends it at once.
+var asked: std.atomic.Value(bool) = .init(false);
+fn onSignal(_: std.posix.SIG) callconv(.c) void {
+    asked.store(true, .monotonic);
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -69,26 +75,32 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    if (config.fine_pass) if (try fineRoutes(arena, &space)) |text| {
+    if (@import("builtin").os.tag != .windows) for ([_]std.posix.SIG{ .INT, .TERM }) |sig|
+        std.posix.sigaction(sig, &.{ .handler = .{ .handler = onSignal }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESETHAND }, null);
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const all_threads = if (config.threads == 0) cpus else config.threads;
+
+    if (config.fine_pass) if (try fineRoutes(arena, &space, all_threads, stopAt(io, began, config.time_limit_s / 4))) |text| {
         // The fine routes are now part of the board, as if they had always been there.
+        space.deinit();
         board = try ar.Board.load(arena, text, rules);
         space = try ar.Space.init(arena, &board, &config, null);
     };
 
-    var team: Team = .{ .space = &space, .io = io };
-    const cpus = std.Thread.getCpuCount() catch 1;
-    const count = @min(config.attempts, if (config.threads == 0) cpus else config.threads);
+    const count = @min(config.attempts, all_threads);
+    var team: Team = .{ .space = &space, .io = io, .threads = all_threads / count, .stop = stopAt(io, began, config.time_limit_s) };
     const threads = try arena.alloc(std.Thread, count);
     for (threads) |*t| t.* = try std.Thread.spawn(.{}, Team.work, .{&team});
     for (threads) |t| t.join();
     const best = team.best orelse return fail("routing failed: {t}\n", .{team.err orelse error.Unknown});
 
     var out: Io.Writer.Allocating = .init(arena);
-    try ar.output.write(&out.writer, &space, best.links);
+    try ar.output.write(&out.writer, &space, best.links, best.wires);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = out.written() });
     std.debug.print("{d} connections missing, {d} vias, {d:.1} mm of track, {d} rounds, {d} ms\n", .{
         best.missing, best.vias, best.length_mm, best.rounds, began.untilNow(io, .awake).toMilliseconds(),
     });
+    if (best.pairs > 0) std.debug.print("{d} of {d} differential pairs run side by side, for {d:.0}% of the length of all pairs\n", .{ best.coupled, best.pairs, best.coupled_share * 100 });
     for (best.gaps, board.nets) |gaps, net| for (gaps) |node| {
         const p = space.point(node);
         std.debug.print("  not connected: {s} at {d:.2}, {d:.2} on {s}\n", .{ net.name, p.x, p.y, board.layers[node / space.area].name });
@@ -96,29 +108,47 @@ pub fn main(init: std.process.Init) !u8 {
     return if (best.missing == 0) 0 else 2;
 }
 
+/// Leaves the last fifth of the time for untangling what still clashes.
+fn stopAt(io: Io, began: Io.Timestamp, seconds: f64) ar.Router.Stop {
+    if (seconds == 0) return .{ .io = io, .asked = &asked };
+    return .{
+        .io = io,
+        .asked = &asked,
+        .negotiate_until = began.addDuration(.{ .nanoseconds = @intFromFloat(seconds * 0.8 * std.time.ns_per_s) }),
+        .until = began.addDuration(.{ .nanoseconds = @intFromFloat(seconds * std.time.ns_per_s) }),
+    };
+}
+
 /// Routes the nets that need a finer grid. Returns the board with them added, or null if
 /// there are none.
-fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space) !?[]const u8 {
+fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space, threads: usize, stop: ar.Router.Stop) !?[]const u8 {
     const gpa = std.heap.smp_allocator;
     var temp: std.heap.ArenaAllocator = .init(gpa);
     defer temp.deinit();
     const nets = nets: {
-        var probe: ar.Router = try .init(gpa, temp.allocator(), space, 0);
+        const probe: *ar.Router = try .init(gpa, temp.allocator(), space, 0, threads);
         defer probe.deinit();
-        break :nets try arena.dupe(u16, try probe.unroutable());
+        var list: std.ArrayList(u16) = .empty;
+        // The two nets of a pair stay together.
+        for (try probe.unroutable()) |net| for ([_]u16{ net, space.mate[net] }) |n| {
+            if (n != 0 and std.mem.indexOfScalar(u16, list.items, n) == null) try list.append(arena, n);
+        };
+        break :nets list.items;
     };
     if (nets.len == 0) return null;
     _ = temp.reset(.free_all);
 
     var config = space.config.*;
     config.grid_mm /= 2;
-    const fine = try ar.Space.init(temp.allocator(), space.board, &config, nets);
-    var router: ar.Router = try .init(gpa, temp.allocator(), &fine, 0);
+    var fine = try ar.Space.init(temp.allocator(), space.board, &config, nets);
+    defer fine.deinit();
+    const router: *ar.Router = try .init(gpa, temp.allocator(), &fine, 0, @min(threads, config.batch));
     defer router.deinit();
+    router.stop = stop;
     const result = try router.run();
     std.debug.print("{d} nets needed a {d} mm grid, {d} connections still missing\n", .{ nets.len, config.grid_mm, result.missing });
     var out: Io.Writer.Allocating = .init(arena);
-    try ar.output.write(&out.writer, &fine, result.links);
+    try ar.output.write(&out.writer, &fine, result.links, result.wires);
     return out.written();
 }
 
@@ -126,6 +156,9 @@ fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space) !?[]const u8 {
 const Team = struct {
     space: *const ar.Space,
     io: Io,
+    /// Threads per attempt.
+    threads: usize,
+    stop: ar.Router.Stop,
     next: std.atomic.Value(u32) = .init(0),
     mutex: Io.Mutex = .init,
     best: ?ar.Router.Result = null,
@@ -135,7 +168,7 @@ const Team = struct {
     fn work(t: *Team) void {
         while (true) {
             const seed = t.next.fetchAdd(1, .monotonic);
-            if (seed >= t.space.config.attempts) return;
+            if (seed >= t.space.config.attempts or (seed > 0 and t.stop.negotiation())) return;
             t.attempt(seed) catch |e| {
                 t.mutex.lockUncancelable(t.io);
                 defer t.mutex.unlock(t.io);
@@ -148,8 +181,9 @@ const Team = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         var keep = false;
         defer if (!keep) arena.deinit();
-        var router: ar.Router = try .init(gpa, arena.allocator(), t.space, seed);
+        const router: *ar.Router = try .init(gpa, arena.allocator(), t.space, seed, @min(t.threads, t.space.config.batch));
         defer router.deinit();
+        router.stop = t.stop;
         router.show_progress = t.space.config.progress and seed == 0;
         const result = try router.run();
         t.mutex.lockUncancelable(t.io);

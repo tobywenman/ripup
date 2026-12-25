@@ -9,6 +9,9 @@ pub const Class = struct {
     track: f64 = 0.2,
     via: f64 = 0.6,
     drill: f64 = 0.3,
+    /// Track width and gap of differential pairs. 0 means the same as for other tracks.
+    pair_width: f64 = 0,
+    pair_gap: f64 = 0,
     priority: i64 = std.math.maxInt(i32),
 };
 const Pattern = struct { glob: []const u8, class: usize };
@@ -56,6 +59,8 @@ pub fn parse(arena: std.mem.Allocator, source: []const u8) !Rules {
     for (classes.items) |*c| {
         c.clearance = @max(c.clearance, floor);
         c.track = @max(c.track, min_track);
+        c.pair_width = @max(if (c.pair_width > 0) c.pair_width else c.track, min_track);
+        c.pair_gap = @max(c.pair_gap, c.clearance);
     }
     return .{
         .classes = classes.items,
@@ -89,6 +94,8 @@ fn read(v: Value, base: Class) Class {
         .track = number(get(v, "track_width")) orelse base.track,
         .via = number(get(v, "via_diameter")) orelse base.via,
         .drill = number(get(v, "via_drill")) orelse base.drill,
+        .pair_width = number(get(v, "diff_pair_width")) orelse base.pair_width,
+        .pair_gap = number(get(v, "diff_pair_gap")) orelse base.pair_gap,
         .priority = if (number(get(v, "priority"))) |p| @intFromFloat(p) else base.priority,
     };
 }
