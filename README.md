@@ -61,6 +61,7 @@ Exit codes: 0 all connected, 1 error, 2 some connections missing.
 | `src/Rules.zig` | Net classes and board rules from the `.kicad_pro` |
 | `src/Space.zig` | Grid: which net may put copper where, exact clearances, pours with thermal spokes |
 | `src/Router.zig` | A* search and negotiated congestion (PathFinder), then clean-up passes |
+| `src/Tuner.zig` | Makes tracks longer to match lengths |
 | `src/pair.zig` | Splits the path of a differential pair into two tracks |
 | `src/output.zig` | Writes the result |
 
@@ -90,6 +91,25 @@ done, so the result is the same for any number of threads.
 - `classes` keeps tracks from being narrowed further than this from the net's own pads. 0 means nowhere. A low limit can
   leave pads deep under a ball grid unconnected.
 
+### Length matching
+
+```zig
+.pair_skew_mm = 0.1,
+.match = .{
+    .{ .nets = .{ "DDR4_DQ?", "DDR4_DQS_?0", "DDR4_DM_DBI_N0" }, .from = "U1", .to = "U4", .within_mm = 0.5 },
+},
+```
+
+After routing, shorter tracks get bumps, up to `bump_mm` high, until they match the longest one. Paths don't change
+otherwise, so it only works where there is room. The output lists nets that are still too short, and those it couldn't measure.
+
+- `pair_skew_mm` is how much the two tracks of a pair may differ. This is on by default; 0 turns it off. Pairs with more than
+  two groups of pads are only matched on the stretch that runs side by side.
+- `match` lists groups of nets. `from` and `to` are the parts to measure between, needed for nets with more than two pads.
+  `longer_mm` makes the whole group longer than its longest net.
+- Lengths run from pad to pad, with vias. Their depth comes from the board's stackup, or from its thickness with evenly spaced
+  layers if it has none.
+
 `ripup info` lists pads that no track can reach. `config/two_layer.zon`, `config/four_layer.zon` and `config/large.zon` are starting points.
 
 ## Tests and benchmark
@@ -103,7 +123,8 @@ The benchmark compares with Freerouting on the same stripped board; KiCad's rule
 
 ## Not supported yet
 
-- Length matching, also between the two tracks of a pair; vias side by side within a pair's run
+- Vias side by side within a pair's run
+- Matching by signal delay: only lengths are compared, without the delay inside chips or the speed on each layer
 - Blind vias, custom rules (`.kicad_dru`)
 - Finishing big, dense boards: on a 170 x 170 mm eight-layer board with 1,244 connections, 20 minutes on 8 threads and
   2.2 GB left 64 connections open

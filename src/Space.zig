@@ -30,7 +30,14 @@ pub const Kind = struct {
 pub const Pour = struct { net: u16, kind: usize, cells: []Cell, terminal: []u16 };
 pub const Cell = enum(u8) { none, pour, pad };
 /// Copper that is already in one piece, as grid nodes.
-pub const Terminal = struct { nodes: []const u32 };
+const most_items = 40;
+pub const Terminal = struct {
+    nodes: []const u32,
+    /// References of the parts whose pads these are.
+    parts: []const []const u8 = &.{},
+    /// The copper it is made of, unless there is a lot of it.
+    items: []const Board.Item = &.{},
+};
 /// Joins a pad to the grid when no grid point lies inside it.
 pub const Stub = struct { node: u32, to: Point };
 
@@ -683,8 +690,19 @@ fn findTerminals(s: *Space, arena: std.mem.Allocator) !void {
         var terms: std.ArrayList(Terminal) = .empty;
         for (0..mine.items.len) |g| {
             var nodes: std.ArrayList(u32) = .empty;
-            for (mine.items, group) |item, ig| if (ig == g) try s.addNodes(arena, &nodes, item);
-            if (nodes.items.len > 0) try terms.append(arena, .{ .nodes = nodes.items });
+            var parts: std.ArrayList([]const u8) = .empty;
+            var items: std.ArrayList(Board.Item) = .empty;
+            for (mine.items, group) |item, ig| if (ig == g) {
+                try s.addNodes(arena, &nodes, item);
+                if (item.kind == .pad) try parts.append(arena, item.part);
+                if (items.items.len <= most_items) try items.append(arena, item);
+            };
+            if (nodes.items.len == 0) continue;
+            try terms.append(arena, .{
+                .nodes = nodes.items,
+                .parts = parts.items,
+                .items = if (items.items.len <= most_items) items.items else &.{},
+            });
         }
         out.* = terms.items;
     }

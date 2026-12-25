@@ -28,7 +28,7 @@ pub fn strip(w: *Writer, source: []const u8, root: sexpr.Node) !usize {
 }
 
 /// Copies the board and adds the routed tracks and vias at the end.
-pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wires: []const ?pair.Wire) !void {
+pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wires: []const ?pair.Wire, tuned: []const ?[]const Router.Stroke) !void {
     const b = s.board;
     const end = b.root.end - 1;
     var ids: std.Random.DefaultPrng = .init(std.hash.Wyhash.hash(0, b.source));
@@ -36,24 +36,25 @@ pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wi
     try w.writeByte('\n');
     for (links, 0..) |net_links, net| {
         const name = b.nets[net].name;
-        if (wires[net]) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |p, q| {
+        if (tuned[net]) |strokes| {
+            for (strokes) |x| if (x.layer) |layer| {
+                if (x.pts[0].sub(x.pts[1]).len() > 1e-6) try segment(w, x.pts[0], x.pts[1], 2 * x.half, b.layers[layer].name, name, ids.random());
+            } else try via(w, b, x.pts[0], 2 * x.half, 2 * x.drill_r, name, ids.random());
+        }
+        if (tuned[net] == null) if (wires[net]) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |p, q| {
             if (p.sub(q).len() > 1e-6) try segment(w, p, q, x.width, b.layers[x.layer].name, name, ids.random());
         };
         for (net_links) |link| {
             const nodes = link.nodes;
             for ([_]u32{ nodes[0], nodes[nodes.len - 1] }) |node| if (s.stubs.get(node)) |to|
                 try segment(w, s.point(node), to, s.width(@intCast(net), .narrow), b.layers[node / s.area].name, name, ids.random());
+            if (tuned[net] != null) continue;
             var i: usize = 0;
             while (i + 1 < nodes.len) {
                 const p = s.point(nodes[i]);
                 if (nodes[i] % s.area == nodes[i + 1] % s.area) {
                     const v = s.viaKind(@intCast(net), link.size[i + 1]);
-                    try w.print("\t(via\n\t\t(at {d} {d})\n\t\t(size {d})\n\t\t(drill {d})\n\t\t(layers ", .{ mm(p.x), mm(p.y), mm(2 * v.r), mm(2 * v.drill_r) });
-                    try sexpr.quote(w, b.layers[0].name);
-                    try w.writeByte(' ');
-                    try sexpr.quote(w, b.layers[b.layers.len - 1].name);
-                    try w.writeAll(")\n");
-                    try tail(w, name, ids.random());
+                    try via(w, b, p, 2 * v.r, 2 * v.drill_r, name, ids.random());
                     i += 1;
                     continue;
                 }
@@ -66,6 +67,14 @@ pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wi
     try w.writeAll(b.source[end..]);
 }
 
+fn via(w: *Writer, b: *const Board, at: Point, size: f64, drill: f64, net: []const u8, random: std.Random) !void {
+    try w.print("\t(via\n\t\t(at {d} {d})\n\t\t(size {d})\n\t\t(drill {d})\n\t\t(layers ", .{ mm(at.x), mm(at.y), mm(size), mm(drill) });
+    try sexpr.quote(w, b.layers[0].name);
+    try w.writeByte(' ');
+    try sexpr.quote(w, b.layers[b.layers.len - 1].name);
+    try w.writeAll(")\n");
+    try tail(w, net, random);
+}
 fn segment(w: *Writer, a: Point, b: Point, width: f64, layer: []const u8, net: []const u8, random: std.Random) !void {
     try w.print("\t(segment\n\t\t(start {d} {d})\n\t\t(end {d} {d})\n\t\t(width {d})\n\t\t(layer ", .{ mm(a.x), mm(a.y), mm(b.x), mm(b.y), mm(width) });
     try sexpr.quote(w, layer);

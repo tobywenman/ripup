@@ -27,6 +27,8 @@ pub const Item = struct {
     shapes: []const Shape,
     hole: ?Hole = null,
     kind: enum { pad, track, via },
+    /// Reference of the part a pad belongs to.
+    part: []const u8 = "",
     clearance: f64 = 0,
     /// Pads only.
     pos: Point = .{ .x = 0, .y = 0 },
@@ -58,6 +60,8 @@ items: []const Item,
 zones: []const Zone,
 keepouts: []const Keepout,
 edges: []const Shape,
+/// Of the middle of each copper layer below the top, in mm.
+depths: []const f64 = &@as([max_layers]f64, @splat(0)),
 
 const Loader = struct {
     arena: std.mem.Allocator,
@@ -150,6 +154,13 @@ const Loader = struct {
         const angle = if (at.items.len > 3) try at.num(3) else 0;
         const join = try joinOf(f);
         const clearance = try f.childNum("clearance") orelse 0;
+        const first = l.items.items.len;
+        defer {
+            const part = for (f.items) |n| {
+                if (n.is("property") and std.mem.eql(u8, n.str(1) orelse "", "Reference")) break n.str(2) orelse "";
+            } else "";
+            for (l.items.items[first..]) |*i| i.part = part;
+        }
         for (f.items) |n| {
             if (n.is("pad")) {
                 try l.pad(n, origin, angle, join, clearance);
@@ -332,7 +343,32 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, rules: Rules) !Board {
         .zones = l.zones.items,
         .keepouts = l.keepouts.items,
         .edges = l.edges.items,
+        .depths = try layerDepths(arena, root, l.layers.items),
     };
+}
+
+/// From the stackup if the board has one. Otherwise the layers are taken to be evenly spaced.
+fn layerDepths(arena: std.mem.Allocator, root: Node, layers: []const Layer) ![]const f64 {
+    const out = try arena.alloc(f64, layers.len);
+    const total = (if (root.child("general")) |g| try g.childNum("thickness") else null) orelse 1.6;
+    for (out, 0..) |*d, i| d.* = total * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(@max(1, layers.len - 1)));
+    const stackup = (root.child("setup") orelse return out).child("stackup") orelse return out;
+    const from_stackup = try arena.alloc(f64, layers.len);
+    var found: usize = 0;
+    var depth: f64 = 0;
+    for (stackup.items) |n| if (n.is("layer")) {
+        var thickness: f64 = 0;
+        for (n.items) |c| if (c.is("thickness")) {
+            thickness += try c.num(1);
+        };
+        // Mask and silkscreen come first, but only distances between layers matter.
+        for (layers, from_stackup) |layer, *d| if (std.mem.eql(u8, layer.name, n.str(1) orelse "")) {
+            d.* = depth + thickness / 2;
+            found += 1;
+        };
+        depth += thickness;
+    };
+    return if (found == layers.len) from_stackup else out;
 }
 
 pub fn classOf(b: Board, net: u16) Rules.Class {

@@ -97,7 +97,7 @@ test "route the whole board, twice the same" {
         const result = try r.run();
         try testing.expectEqual(0, result.missing);
         var out: std.Io.Writer.Allocating = .init(a);
-        try ar.output.write(&out.writer, &s, result.links, result.wires);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
         t.* = out.written();
     }
     try testing.expectEqualStrings(text[0], text[1]);
@@ -187,7 +187,7 @@ test "nets routed side by side: same result on one thread or four" {
         const result = try r.run();
         try testing.expectEqual(0, result.missing);
         var out: std.Io.Writer.Allocating = .init(a);
-        try ar.output.write(&out.writer, &s, result.links, result.wires);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
         t.* = out.written();
     }
     try testing.expectEqualStrings(text[0], text[1]);
@@ -208,7 +208,7 @@ test "stopped at once, it still gives a result without clashes" {
     const result = try r.run();
     try testing.expect(result.missing < 20);
     var out: std.Io.Writer.Allocating = .init(a);
-    try ar.output.write(&out.writer, &s, result.links, result.wires);
+    try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
     try expectClearances(try loadBoard(a, out.written()));
 }
 
@@ -295,9 +295,91 @@ test "a differential pair runs side by side at its width and gap" {
             if (p.sub(q).len() > 0.2) try testing.expectApproxEqAbs(0.3, d, 1e-6);
         }
         var out: std.Io.Writer.Allocating = .init(a);
-        try ar.output.write(&out.writer, &s, result.links, result.wires);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
         const done = try loadBoard(a, out.written());
         try expectClearances(.{ .source = done.source, .root = done.root, .rules = b.rules, .layers = done.layers, .nets = b.nets, .items = done.items, .zones = done.zones, .keepouts = done.keepouts, .edges = done.edges });
+    }
+}
+
+/// Length of a net that has a pad at each end and no branches, vias included.
+fn lengthOf(b: ar.Board, net: []const u8) f64 {
+    var sum: f64 = 0;
+    for (b.items) |x| if (std.mem.eql(u8, b.nets[x.net].name, net)) {
+        if (x.kind == .via) sum += 1.6;
+        if (x.kind == .track) sum += x.shapes[0].pts[0].sub(x.shapes[0].pts[x.shapes[0].pts.len - 1]).len();
+    };
+    // From the ends of the tracks to the middle of the pads.
+    for (b.items) |pad| if (pad.kind == .pad and std.mem.eql(u8, b.nets[pad.net].name, net)) {
+        var d = std.math.inf(f64);
+        for (b.items) |x| if (x.kind == .track and x.net == pad.net) for (x.shapes[0].pts) |p| {
+            d = @min(d, p.sub(pad.pos).len());
+        };
+        sum += d;
+    };
+    return sum;
+}
+
+test "the two tracks of a pair get the same length" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = try pairBoard(a, .{ "D_P", "D_N" }, wall);
+    for ([_]f64{ 0, 0.02 }) |skew| {
+        const config: ar.Config = .{ .pair_skew_mm = skew };
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 2);
+        defer r.deinit();
+        const result = try r.run();
+        try testing.expectEqual(0, result.missing);
+        try testing.expectEqual(1, result.coupled);
+        var out: std.Io.Writer.Allocating = .init(a);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+        const done = try loadBoard(a, out.written());
+        const apart = @abs(lengthOf(done, "D_P") - lengthOf(done, "D_N"));
+        if (skew == 0) {
+            try testing.expect(apart > 0.1);
+            continue;
+        }
+        try testing.expectEqual(1, result.lengths.matched);
+        try testing.expect(apart <= skew + 1e-3);
+        try expectClearances(.{ .source = done.source, .root = done.root, .rules = b.rules, .layers = done.layers, .nets = b.nets, .items = done.items, .zones = done.zones, .keepouts = done.keepouts, .edges = done.edges });
+    }
+}
+
+test "nets of a group get the same length where there is room" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 60 30) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
+        \\    (pad "1" smd rect (at 0 0) (size 0.6 0.3) (layers "F.Cu") (net "DQ0"))
+        \\    (pad "2" smd rect (at 0 6) (size 0.6 0.3) (layers "F.Cu") (net "DQ1"))
+        \\    (pad "3" smd rect (at 0 12) (size 0.6 0.3) (layers "F.Cu") (net "DQ2")))
+        \\  (footprint "b" (layer "F.Cu") (at 30 10) (property "Reference" "U2")
+        \\    (pad "1" smd rect (at 0 0) (size 0.6 0.3) (layers "F.Cu") (net "DQ0"))
+        \\    (pad "2" smd rect (at 10 6) (size 0.6 0.3) (layers "F.Cu") (net "DQ1"))
+        \\    (pad "3" smd rect (at 15 12) (size 0.6 0.3) (layers "F.Cu") (net "DQ2"))))
+    ;
+    const b = try loadBoard(a, source);
+    for ([_]?f64{ null, 4 }) |longer| {
+        const config: ar.Config = .{ .match = &.{.{ .nets = &.{"DQ*"}, .from = "U1", .to = "U2", .within_mm = 0.05, .longer_mm = longer }} };
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 2);
+        defer r.deinit();
+        const result = try r.run();
+        try testing.expectEqual(0, result.missing);
+        try testing.expectEqual(3, result.lengths.compared);
+        try testing.expectEqual(3, result.lengths.matched);
+        var out: std.Io.Writer.Allocating = .init(a);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+        const done = try loadBoard(a, out.written());
+        for ([_][]const u8{ "DQ0", "DQ1", "DQ2" }) |net|
+            try testing.expectApproxEqAbs(35 + (longer orelse 0), lengthOf(done, net), 0.06);
+        try expectClearances(done);
     }
 }
 

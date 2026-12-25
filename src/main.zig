@@ -95,12 +95,15 @@ pub fn main(init: std.process.Init) !u8 {
     const best = team.best orelse return fail("routing failed: {t}\n", .{team.err orelse error.Unknown});
 
     var out: Io.Writer.Allocating = .init(arena);
-    try ar.output.write(&out.writer, &space, best.links, best.wires);
+    try ar.output.write(&out.writer, &space, best.links, best.wires, best.tuned);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = out.written() });
     std.debug.print("{d} connections missing, {d} vias, {d:.1} mm of track, {d} rounds, {d} ms\n", .{
         best.missing, best.vias, best.length_mm, best.rounds, began.untilNow(io, .awake).toMilliseconds(),
     });
     if (best.pairs > 0) std.debug.print("{d} of {d} differential pairs run side by side, for {d:.0}% of the length of all pairs\n", .{ best.coupled, best.pairs, best.coupled_share * 100 });
+    if (best.lengths.compared > 0) std.debug.print("{d} of {d} nets and pairs to match have the right length\n", .{ best.lengths.matched, best.lengths.compared });
+    for (best.lengths.unmeasured) |net| std.debug.print("  length not compared: {s}\n", .{board.nets[net].name});
+    for (best.lengths.misses) |m| std.debug.print("  no room to lengthen: {s} is {d:.2} mm short\n", .{ board.nets[m.net].name, m.short_by });
     for (best.gaps, board.nets) |gaps, net| for (gaps) |node| {
         const p = space.point(node);
         std.debug.print("  not connected: {s} at {d:.2}, {d:.2} on {s}\n", .{ net.name, p.x, p.y, board.layers[node / space.area].name });
@@ -140,6 +143,8 @@ fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space, threads: usize, 
 
     var config = space.config.*;
     config.grid_mm /= 2;
+    // The other nets of the groups are not there yet.
+    config.match = &.{};
     var fine = try ar.Space.init(temp.allocator(), space.board, &config, nets);
     defer fine.deinit();
     const router: *ar.Router = try .init(gpa, temp.allocator(), &fine, 0, @min(threads, config.batch));
@@ -148,7 +153,7 @@ fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space, threads: usize, 
     const result = try router.run();
     std.debug.print("{d} nets needed a {d} mm grid, {d} connections still missing\n", .{ nets.len, config.grid_mm, result.missing });
     var out: Io.Writer.Allocating = .init(arena);
-    try ar.output.write(&out.writer, &fine, result.links, result.wires);
+    try ar.output.write(&out.writer, &fine, result.links, result.wires, result.tuned);
     return out.written();
 }
 

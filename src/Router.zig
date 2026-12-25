@@ -11,6 +11,7 @@ const Point = geom.Point;
 const pages = @import("pages.zig");
 const pair = @import("pair.zig");
 const Wire = pair.Wire;
+const Tuner = @import("Tuner.zig");
 const Router = @This();
 
 /// Grid nodes from one piece of copper to another. A change of layer is a via.
@@ -33,6 +34,9 @@ pub const Result = struct {
     links: []const []const Link,
     /// Per net: its half of a differential pair.
     wires: []const ?Wire,
+    /// Per net: all its tracks and vias if some of them were made longer. Replaces the others.
+    tuned: []const ?[]const Stroke,
+    lengths: Tuner.Report = .{},
     /// Connections that could not be made.
     missing: usize,
     /// Per net: a node on each piece of copper that is still cut off.
@@ -82,6 +86,7 @@ const Net = struct {
     vias: std.ArrayList(u32) = .empty,
     gaps: std.ArrayList(u32) = .empty,
     wire: ?Wire = null,
+    tuned: ?[]const Stroke = null,
     /// The nets that are routed together with this one, itself first. Empty for the second
     /// net of a pair, which goes with the first.
     unit: []const u16 = &.{},
@@ -152,7 +157,7 @@ strokes: std.ArrayList(Stroke) = .empty,
 points: std.ArrayList(u32) = .empty,
 
 /// One straight track, or a via if `layer` is null.
-const Stroke = struct {
+pub const Stroke = struct {
     pts: [2]Point,
     half: f64,
     drill_r: f64 = 0,
@@ -224,7 +229,7 @@ const Worker = struct {
         return false;
     }
 
-    fn keepClearOf(w: *Worker, other: u16) !void {
+    pub fn keepClearOf(w: *Worker, other: u16) !void {
         const r = w.r;
         const s = r.s;
         const class = s.board.classOf(other);
@@ -250,15 +255,15 @@ const Worker = struct {
             }
         }
     }
-    fn forget(w: *Worker) void {
+    pub fn forget(w: *Worker) void {
         for (w.avoided.items) |p| w.avoid[p.kind][p.index] = false;
         w.avoided.clearRetainingCapacity();
     }
 
-    const Station = struct { at: Point, pads: [2]Point, layers: u32 };
+    const Station = struct { at: Point, pads: [2]Point, layers: u32, terms: [2]usize };
 
     /// Pads of the two nets that belong together, as the two ends of the pair's run.
-    fn stations(w: *Worker, a: std.mem.Allocator, unit: []const u16) !?[2]Station {
+    pub fn stations(w: *Worker, a: std.mem.Allocator, unit: []const u16) !?[2]Station {
         const r = w.r;
         const s = r.s;
         const most_apart = 8;
@@ -283,7 +288,7 @@ const Worker = struct {
             const nodes = [2][]const u32{ s.terminals[unit[0]][best.i].nodes, s.terminals[unit[1]][best.j].nodes };
             const p = r.middle(nodes[0]);
             const n = r.middle(nodes[1]);
-            try list.append(a, .{ .at = .{ .x = (p.x + n.x) / 2, .y = (p.y + n.y) / 2 }, .pads = .{ p, n }, .layers = r.bounds(nodes[0]).layers & r.bounds(nodes[1]).layers });
+            try list.append(a, .{ .at = .{ .x = (p.x + n.x) / 2, .y = (p.y + n.y) / 2 }, .pads = .{ p, n }, .layers = r.bounds(nodes[0]).layers & r.bounds(nodes[1]).layers, .terms = .{ best.i, best.j } });
         }
         // With more than two, the longest leg of the tree that joins them runs as a pair.
         if (list.items.len < 2) return null;
@@ -1119,7 +1124,30 @@ pub fn run(r: *Router) !Result {
         if (!now.betterThan(last)) break;
         last = now;
     }
+    if (r.s.config.match.len > 0 or (r.s.config.pair_skew_mm > 0 and best.pairs > 0)) try r.tune(&best, pours.items);
     return best;
+}
+
+/// Evens out the lengths of nets that belong together, starting from the best result.
+fn tune(r: *Router, best: *Result, pours: []const u16) !void {
+    for (r.nets, 0..) |_, i| r.ripUpOne(@intCast(i));
+    for (r.nets, best.links, best.gaps, best.wires, 0..) |*n, links, gaps, wire, i| {
+        if (!n.active) continue;
+        n.links = .fromOwnedSlice(try r.arena.dupe(Link, links));
+        n.gaps = .fromOwnedSlice(try r.arena.dupe(u32, gaps));
+        n.wire = wire;
+        n.routed = true;
+        try r.occupyOne(@intCast(i));
+    }
+    const report = try Tuner.run(r, r.arena);
+    // The bumps may have cut the pours up in new places.
+    try r.reroute(pours, false, 1, null);
+    const rounds = best.rounds;
+    const missing = best.missing;
+    const now = try r.result(rounds);
+    if (now.missing > missing) return;
+    best.* = now;
+    best.lengths = report;
 }
 
 /// Can the net have copper there at all, and now if clashes are forbidden?
@@ -1195,7 +1223,9 @@ fn result(r: *Router, rounds: u32) !Result {
     const links = try r.arena.alloc([]const Link, r.nets.len);
     const gaps = try r.arena.alloc([]const u32, r.nets.len);
     const wires = try r.arena.alloc(?Wire, r.nets.len);
-    var out: Result = .{ .links = links, .wires = wires, .gaps = gaps, .missing = 0, .cost = 0, .vias = 0, .length_mm = 0, .rounds = rounds };
+    const tuned = try r.arena.alloc(?[]const Stroke, r.nets.len);
+    for (r.nets, tuned) |n, *x| x.* = if (n.tuned) |y| try r.arena.dupe(Stroke, y) else null;
+    var out: Result = .{ .links = links, .wires = wires, .tuned = tuned, .gaps = gaps, .missing = 0, .cost = 0, .vias = 0, .length_mm = 0, .rounds = rounds };
     var in_pairs: f64 = 0;
     var side_by_side: f64 = 0;
     for (r.nets, links, gaps, wires, 0..) |n, *l, *gap, *wire, i| {
@@ -1273,12 +1303,18 @@ fn clashes(r: *Router, net: u16, raise: bool) bool {
     return found;
 }
 
-fn ripUpOne(r: *Router, net: u16) void {
+/// Stops keeping other nets away.
+pub fn freeOne(r: *Router, net: u16) void {
     const n = &r.nets[net];
     for (n.spots.items) |p| for (r.users[p.kind][p.index..][0..p.len]) |*u| {
         u.* -= 1;
     };
     n.spots.clearRetainingCapacity();
+}
+fn ripUpOne(r: *Router, net: u16) void {
+    r.freeOne(net);
+    const n = &r.nets[net];
+    n.tuned = null;
     n.links = .empty;
     n.vias = .empty;
     n.gaps = .empty;
@@ -1346,6 +1382,7 @@ fn isTaken(r: *Router, net: u16, kind: usize, index: u32) bool {
 fn strokesOf(r: *Router, net: u16, out: *std.ArrayList(Stroke)) !void {
     const s = r.s;
     out.clearRetainingCapacity();
+    if (r.nets[net].tuned) |x| return out.appendSlice(r.gpa, x);
     if (r.nets[net].wire) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |a, b|
         try out.append(r.gpa, .{ .pts = .{ a, b }, .half = x.width / 2, .layer = x.layer });
     for (r.nets[net].links.items) |link| {
@@ -1367,7 +1404,7 @@ fn strokesOf(r: *Router, net: u16, out: *std.ArrayList(Stroke)) !void {
 }
 
 /// Marks where the net's new tracks and vias keep other nets away.
-fn occupyOne(r: *Router, net: u16) !void {
+pub fn occupyOne(r: *Router, net: u16) !void {
     const s = r.s;
     const class = s.board.classOf(net);
     try r.strokesOf(net, &r.strokes);

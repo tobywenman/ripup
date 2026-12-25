@@ -7,6 +7,7 @@ pub const Board = @import("Board.zig");
 pub const Space = @import("Space.zig");
 pub const Router = @import("Router.zig");
 pub const pair = @import("pair.zig");
+pub const Tuner = @import("Tuner.zig");
 pub const output = @import("output.zig");
 
 test {

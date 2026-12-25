@@ -21,6 +21,19 @@ pub const Class = struct {
 /// the other has `n`.
 pub const Pair = struct { p: []const u8, n: []const u8 };
 
+/// Nets that should have the same length. Names may contain `*` and `?`.
+pub const Match = struct {
+    nets: []const []const u8,
+    /// Measure between the pads of these two parts, such as "U1" and "U5". Only needed for
+    /// nets with more than two pads.
+    from: []const u8 = "",
+    to: []const u8 = "",
+    /// How much shorter than the longest a net may be.
+    within_mm: f64 = 0.5,
+    /// Makes all of them this much longer than the longest one is.
+    longer_mm: ?f64 = null,
+};
+
 /// Spacing of the routing grid.
 grid_mm: f64 = 0.1,
 /// Cost of one via.
@@ -48,6 +61,13 @@ pairs: []const Pair = &.{.{ .p = "_P", .n = "_N" }},
 pair_fan_mm: f64 = 2.5,
 /// Cost of 1 mm of track where the two tracks of a pair run apart.
 pair_split_cost: f32 = 3,
+/// How much the lengths of a pair's two tracks may differ. The shorter one gets small bumps
+/// to make up for more. 0 leaves pairs as they are.
+pair_skew_mm: f64 = 0.1,
+/// Groups of nets to make equally long.
+match: []const Match = &.{},
+/// Greatest height of the bumps that make tracks longer.
+bump_mm: f64 = 2,
 /// Route nets that the grid is too coarse for on one of half the spacing, before the rest.
 fine_pass: bool = true,
 /// Nets to leave alone.
@@ -80,10 +100,11 @@ pub fn parse(arena: std.mem.Allocator, source: [:0]const u8, diag: *std.zon.pars
 }
 
 pub fn check(c: Config) !void {
-    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.batch >= 1;
+    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.bump_mm > 0 and c.batch >= 1;
     if (!positive or c.attempts == 0 or c.max_rounds == 0) return error.BadConfig;
     for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
     for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;
+    for (c.match) |m| if (!(m.within_mm >= 0) or (m.from.len == 0) != (m.to.len == 0)) return error.BadConfig;
     // The A* estimate assumes that no layer is cheaper than 1.
     for (c.layers) |l| if (l.cost < 1) return error.BadConfig;
 }
