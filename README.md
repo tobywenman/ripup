@@ -18,12 +18,19 @@ Ripup is a PCB autorouter for KiCad 10, written in Zig 0.17 with no dependencies
 [FMC-IO](https://github.com/tobywenman/fmc-io), a dense four-layer board with 370 connections. Its hand-planned HDMI, USB and
 converter tracks were locked and kept:
 
-| | Ripup |
-|---|---|
-| Time | 43 s |
-| Unconnected / rule errors | 0 / 0 |
-| Vias | 226 |
-| Track length | 4,052 mm |
+| | Ripup | Freerouting 2.6.0 |
+|---|---|---|
+| Time | **43 s** | 15 min 3 s |
+| CPU time | **2 min 6 s** | 96 min |
+| Peak memory | **1,222 MB** | 2,376 MB |
+| Unconnected | **0** | 8 |
+| Rule errors | **0** | 2 |
+| Vias | **226** | 280 |
+| Track length | **4,052 mm** | 4,483 mm |
+
+Freerouting was limited to 25 passes here; its log still showed 5 unrouted at the last one. Four of its 8 gaps are pieces
+of the ground pour, which it doesn't model and a few stitching vias would join. The other four are USB PHY pins with only
+a few hundredths of a mm to spare.
 
 Both routers start from the same stripped board. KiCad refills the zones and runs its own design rule check on the result.
 Measured on a Ryzen 7 5700U, with four Ripup attempts in parallel. These are only two boards, and Ripup was developed on
