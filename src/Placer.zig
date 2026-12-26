@@ -33,6 +33,8 @@ pub const Outcome = struct {
     /// Per part that moved: how far in all.
     moves: []const Moved,
     tries: usize,
+    /// Nets that had made a long detour.
+    shortened: usize,
 };
 
 gpa: std.mem.Allocator,
@@ -58,6 +60,7 @@ swaps: u32 = 0,
 /// Per net: keeps its place until `swaps_done` reaches this.
 safe_until: []u32,
 swaps_done: u32 = 0,
+shortened: usize = 0,
 passes: u32,
 /// What was tried in a window before.
 tried: std.AutoHashMapUnmanaged(Key, void) = .empty,
@@ -72,7 +75,7 @@ pub fn gapsOf(arena: std.mem.Allocator, s: *const Space, result: Router.Result) 
 }
 
 /// Moves parts for as long as that helps. `shift` is that of the grid that `start` was made on.
-pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, rules: Rules, config: *const Config, shift: Point, start: State, threads: usize, stop: ?Router.Stop) !Outcome {
+pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, rules: Rules, config: *const Config, shift: Point, start: State, threads: usize, stop: ?Router.Stop, last_stop: ?Router.Stop) !Outcome {
     var c = config.*;
     // The final run after the moves does the rest.
     c.pair_skew_mm = 0;
@@ -105,9 +108,13 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, rules: Rules, confi
         // The slow searches need not start over.
         if (p.state.missing < missing) p.swaps = @min(p.swaps, 1);
     }
+    // Room for a connection is sometimes found a long way round.
+    p.stop = last_stop;
+    var idle: u32 = 0;
+    while (idle < p.passes and p.config.detour_mm > 0 and !p.stopped()) idle = if (try p.stepShorten()) |gain| (if (gain) 0 else idle + 1) else break;
     var moves: std.ArrayList(Moved) = .empty;
     for (p.total, first.footprints) |by, f| if (by.len() > 1e-6) try moves.append(arena, .{ .ref = f.ref, .from = f.pos, .to = f.pos.add(by), .angle = f.angle });
-    return .{ .state = p.state, .moves = moves.items, .tries = p.tries };
+    return .{ .state = p.state, .moves = moves.items, .tries = p.tries, .shortened = p.shortened };
 }
 fn stopped(p: *Placer) bool {
     return if (p.stop) |s| s.cleanup() else false;
@@ -495,6 +502,8 @@ const Knot = struct {
     net: u16,
     seed: u64,
     arena: std.heap.ArenaAllocator,
+    /// Route it anew, and shorter than this.
+    below: ?f64 = null,
     done: bool = false,
     tracks: ?[]const Board.Item = null,
     opened: []const Untangle.Opened = &.{},
@@ -532,6 +541,17 @@ const Knots = struct {
     }
     fn one(k: *Knots, x: *Knot) !void {
         var u: Untangle = .{ .gpa = k.p.gpa, .a = x.arena.allocator(), .board = k.l.board, .config = k.p.config, .shift = k.p.shift, .fixed = k.fixed, .stop = k.p.stop, .seed = x.seed, .yields = k.yields };
+        defer x.done = true;
+        if (x.below) |most| {
+            var others: std.ArrayList(Board.Item) = .empty;
+            for (k.l.before.items) |i| if (i.net != x.net) try others.append(x.arena.allocator(), i);
+            const found = try u.solve(x.net, others.items, 2) orelse return;
+            // Neither may the others make up for it.
+            const all = trackLength(k.l.before.items, null) - trackLength(found, null);
+            if (trackLength(found, x.net) > most or all < min_gain_mm or try Untangle.openEnds(k.p.gpa, k.l.board, x.net, found) > 0) return;
+            x.tracks = found;
+            return;
+        }
         x.tracks = try u.solve(x.net, k.l.before.items, 2);
         x.opened = u.opened.items;
         x.done = true;
@@ -560,10 +580,87 @@ fn stepUntangle(p: *Placer, a: std.mem.Allocator, l: *const Local, cases: []cons
         try k.run();
         var taken = false;
         for (all.items) |x| if (x.tracks) |tracks| {
-            if (taken) try p.again.append(p.gpa, .{ .net = x.net, .seed = x.seed }) else taken = try p.take(a, l, tracks, &.{});
+            if (taken) try p.again.append(p.gpa, .{ .net = x.net, .seed = x.seed }) else taken = try p.take(a, l, tracks, .room);
         };
         if (taken) return true;
     }
+    return false;
+}
+/// Less isn't worth the change.
+const min_gain_mm = 5;
+fn trackLength(tracks: []const Board.Item, net: ?u16) f64 {
+    var sum: f64 = 0;
+    for (tracks) |x| if (x.kind == .track and (net == null or x.net == net.?)) for (x.shapes) |s| {
+        for (s.pts[0 .. s.pts.len - 1], s.pts[1..]) |a, b| sum += a.sub(b).len();
+    };
+    return sum;
+}
+/// The straight lines that join a net's pads, with the least length in all.
+fn directLength(a: std.mem.Allocator, board: *const Board, net: u16) !f64 {
+    var at: std.ArrayList(Point) = .empty;
+    for (board.items) |x| if (x.net == net and x.kind == .pad and x.shapes.len > 0) {
+        const b = x.box();
+        try at.append(a, .{ .x = (b.x0 + b.x1) / 2, .y = (b.y0 + b.y1) / 2 });
+    };
+    var sum: f64 = 0;
+    var joined: usize = 1;
+    while (joined < at.items.len) : (joined += 1) {
+        var least = std.math.inf(f64);
+        var best = joined;
+        for (at.items[0..joined]) |p| for (at.items[joined..], joined..) |q, j| {
+            const d = p.sub(q).len();
+            if (d < least) {
+                least = d;
+                best = j;
+            }
+        };
+        sum += least;
+        std.mem.swap(Point, &at.items[joined], &at.items[best]);
+    }
+    return sum;
+}
+/// Routes nets anew that go a long way round. Returns null if there are none.
+fn stepShorten(p: *Placer) !?bool {
+    var temp: std.heap.ArenaAllocator = .init(p.gpa);
+    defer temp.deinit();
+    const a = temp.allocator();
+    const board = try Board.load(a, p.state.source, p.rules);
+    const m: Mover = try .init(a, &board, &p.config);
+    var before = try Board.load(a, p.state.routed, p.rules);
+    before.items = before.items[board.items.len..];
+    const l: Local = try .init(a, p, &board, &before, &m);
+    const fixed = try a.dupe(bool, l.fixed);
+    for (fixed, p.state.mates) |*f, mate| f.* = f.* or mate != 0;
+    var all: std.ArrayList(Knot) = .empty;
+    defer for (all.items) |*x| x.arena.deinit();
+    const Sum = struct { net: u16, length: f64 };
+    var sums: std.ArrayList(Sum) = .empty;
+    const has = try a.alloc(bool, board.nets.len);
+    @memset(has, false);
+    for (before.items) |x| has[x.net] = true;
+    for (p.state.gaps) |g| has[g.net] = false;
+    for (has, fixed, 0..) |yes, f, i| if (yes and !f) {
+        const length = trackLength(before.items, @intCast(i));
+        const direct = try directLength(a, &board, @intCast(i));
+        if (length > direct + p.config.detour_mm and length > 1.5 * direct) try sums.append(a, .{ .net = @intCast(i), .length = length });
+    };
+    if (sums.items.len == 0) return null;
+    // The longest first.
+    std.mem.sort(Sum, sums.items, {}, struct {
+        fn f(_: void, x: Sum, y: Sum) bool {
+            return x.length > y.length;
+        }
+    }.f);
+    for (sums.items) |x| {
+        try all.append(a, .{ .net = x.net, .seed = p.seed, .below = x.length - min_gain_mm, .arena = .init(p.gpa) });
+        p.seed += 1;
+    }
+    var k: Knots = .{ .p = p, .l = &l, .fixed = fixed, .all = all.items };
+    try k.run();
+    for (all.items, sums.items) |x, old| if (x.tracks) |tracks| if (try p.take(a, &l, tracks, .{ .shorter = .{ .net = x.net, .from = old.length, .to = trackLength(tracks, x.net) } })) {
+        p.shortened += 1;
+        return true;
+    };
     return false;
 }
 /// Lets an open net have the place of another one, which is open then instead. That gains
@@ -598,7 +695,7 @@ fn stepSwap(p: *Placer) !bool {
         std.mem.rotate(Knot, all.items, p.seed % all.items.len);
         var k: Knots = .{ .p = p, .l = &l, .fixed = fixed, .yields = yields, .all = all.items };
         try k.run();
-        for (all.items) |x| if (x.tracks) |tracks| if (try p.take(a, &l, tracks, x.opened)) {
+        for (all.items) |x| if (x.tracks) |tracks| if (try p.take(a, &l, tracks, if (x.opened.len > 0) .{ .place = x.opened } else .room)) {
             p.swaps += 1;
             p.swaps_done += 1;
             p.safe_until[x.net] = p.swaps_done + 8;
@@ -608,8 +705,14 @@ fn stepSwap(p: *Placer) !bool {
     }
     return false;
 }
+const Why = union(enum) {
+    room,
+    /// These are open instead.
+    place: []const Untangle.Opened,
+    shorter: struct { net: u16, from: f64, to: f64 },
+};
 /// Makes these tracks the new state.
-fn take(p: *Placer, a: std.mem.Allocator, l: *const Local, tracks: []const Board.Item, opened: []const Untangle.Opened) !bool {
+fn take(p: *Placer, a: std.mem.Allocator, l: *const Local, tracks: []const Board.Item, why: Why) !bool {
     const source = p.state.source;
     const end = std.mem.lastIndexOfScalar(u8, source, ')').?;
     var out: std.Io.Writer.Allocating = .init(a);
@@ -626,14 +729,15 @@ fn take(p: *Placer, a: std.mem.Allocator, l: *const Local, tracks: []const Board
         for (p.state.gaps[0..i]) |o| before += @intFromBool(o.net == g.net);
         if (before < try Untangle.openEnds(p.gpa, l.board, g.net, tracks)) try gaps.append(a, g);
     }
-    for (opened) |x| for (0..x.more) |_| try gaps.append(a, .{ .net = x.net, .at = x.at });
+    if (why == .place) for (why.place) |x| for (0..x.more) |_| try gaps.append(a, .{ .net = x.net, .at = x.at });
     var s: State = .{ .source = source, .routed = out.written(), .missing = gaps.items.len, .gaps = gaps.items, .mates = p.state.mates };
     if (l.anyPour()) s = try p.whole(a, s.source, s.routed, &.{});
-    if (opened.len > 0) {
-        if (s.missing > p.state.missing) return false;
-    } else if (s.missing >= p.state.missing) return false;
+    if (s.missing > p.state.missing or (why == .room and s.missing == p.state.missing)) return false;
     if (try p.splitsPair(a, s)) return false;
-    if (p.show_progress) std.debug.print("  {s}: {d} connections missing\n", .{ try p.closedBy(a, l.board, s.gaps, if (opened.len > 0) "taking a place" else "making room"), s.missing });
+    if (p.show_progress) switch (why) {
+        .shorter => |x| std.debug.print("  {s} has {d:.1} mm of track instead of {d:.1}\n", .{ l.board.nets[x.net].name, x.to, x.from }),
+        else => std.debug.print("  {s}: {d} connections missing\n", .{ try p.closedBy(a, l.board, s.gaps, if (why == .place) "taking a place" else "making room"), s.missing }),
+    };
     p.state = .{ .source = p.state.source, .routed = try p.arena.dupe(u8, s.routed), .missing = s.missing, .gaps = try p.arena.dupe(Gap, s.gaps), .mates = p.state.mates };
     return true;
 }

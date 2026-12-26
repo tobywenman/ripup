@@ -126,6 +126,11 @@ If that no longer helps, an open net may take the place of others, as long as no
 others then get their turn, and often there is a way for them somewhere else. A net that has just taken a place keeps it for a
 while, so that two don't push each other to and fro.
 
+Room for a connection is sometimes only found a long way round. So in the end, nets with over `detour_mm` (15 by default, 0 for
+never) more track than the straight lines between their pads are routed anew in the same way, and keep the new tracks if they
+are at least 5 mm shorter. With `--resume`, this can also change nets that were finished before. Pairs and nets with a copper
+area are left alone.
+
 A pair stays open rather than being connected with track lengths that differ by more than `pair_apart_mm` (5 by default, 0 for no
 limit). Finished pairs beyond that, for example from an earlier result, are listed at the end of the output.
 

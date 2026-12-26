@@ -100,6 +100,10 @@ cleanup_passes: u32 = 6,
 /// in their way, first whole nets and then just in small boxes where they are in the way. Stop
 /// after this many passes over them without success. 0 turns this off.
 repair_passes: u32 = 3,
+/// Nets with this much more track than the straight lines between their pads, and at least half
+/// as much again, are routed anew at the end, if that makes them shorter and opens nothing. 0
+/// turns this off, and so does `repair_passes = 0`.
+detour_mm: f64 = 15,
 /// Parts to move if connections are still missing at the end. None unless listed.
 movable: []const Movable = &.{},
 /// Independent attempts with different net orders. The best one is kept.
@@ -121,7 +125,7 @@ pub fn parse(arena: std.mem.Allocator, source: [:0]const u8, diag: *std.zon.pars
 }
 
 pub fn check(c: Config) !void {
-    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.pair_apart_mm >= 0 and c.bump_mm > 0 and c.batch >= 1;
+    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.pair_apart_mm >= 0 and c.bump_mm > 0 and c.batch >= 1 and c.detour_mm >= 0;
     if (!positive or c.attempts == 0 or c.max_rounds == 0) return error.BadConfig;
     for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
     for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;

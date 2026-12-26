@@ -566,7 +566,7 @@ fn place(a: std.mem.Allocator, source: []const u8, config: *const ar.Config) !st
         .missing = result.missing,
         .gaps = try ar.Placer.gapsOf(a, &s, result),
         .mates = s.mate,
-    }, 4, null) };
+    }, 4, null, null) };
 }
 
 test "a part in the way moves, with its own track and via" {
@@ -929,4 +929,36 @@ test "a track with a loose end still joins what meets it before that" {
     try testing.expectEqual(2, route.strokes.len);
     // Without the part that leads nowhere.
     for (route.strokes) |x| for (x.pts) |p| try testing.expect(p.x < 15.01);
+}
+
+test "a net that goes a long way round gets a shorter way" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 5) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (footprint "b" (layer "F.Cu") (at 20 5) (property "Reference" "J2") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\
+    ;
+    const source = head ++ ")\n";
+    const routed = head ++
+        \\  (segment (start 10 5) (end 10 25) (width 0.3) (layer "F.Cu") (net "A"))
+        \\  (segment (start 10 25) (end 20 25) (width 0.3) (layer "F.Cu") (net "A"))
+        \\  (segment (start 20 25) (end 20 5) (width 0.3) (layer "F.Cu") (net "A")))
+        \\
+    ;
+    const board = try loadBoard(a, source);
+    const rules = board.rules;
+    const mates = try a.alloc(u16, board.nets.len);
+    @memset(mates, 0);
+    for ([_]f64{ 15, 0, 60 }) |detour| {
+        const config: ar.Config = .{ .detour_mm = detour };
+        const found = try ar.Placer.run(testing.allocator, a, rules, &config, .{ .x = 0, .y = 0 }, .{ .source = source, .routed = routed, .missing = 0, .gaps = &.{}, .mates = mates }, 1, null, null);
+        const length = lengthOf(try loadBoard(a, found.state.routed), "A");
+        try testing.expectEqual(0, found.state.missing);
+        try testing.expectEqual(@as(usize, @intFromBool(detour == 15)), found.shortened);
+        if (detour == 15) try testing.expect(length < 12) else try testing.expect(length > 49);
+    }
 }

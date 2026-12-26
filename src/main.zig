@@ -113,7 +113,7 @@ pub fn main(init: std.process.Init) !u8 {
     var best = run.route(&board, &space, if (old) |*o| o else null, config.time_limit_s * @as(f64, if (!movable and config.repair_passes == 0) 1 else if (old != null) 0.2 else 0.6)) catch |e| return fail("routing failed: {t}\n", .{e});
     var moves: []const ar.Placer.Moved = &.{};
     var final_source: []const u8 = source;
-    if (best.missing > 0 and (movable or config.repair_passes > 0)) {
+    if ((best.missing > 0 and movable) or config.repair_passes > 0) {
         if (try run.moveParts(source, &board, &space, best)) |after| {
             best = after.best;
             moves = after.moves;
@@ -217,9 +217,10 @@ const Run = struct {
             .missing = best.missing,
             .gaps = try ar.Placer.gapsOf(r.arena, space, best),
             .mates = space.mate,
-        }, r.threads, stopAt(r.io, r.began, total * 0.95));
-        std.debug.print("making room: {d} tries, {d} parts moved, {d} connections missing instead of {d}\n", .{ found.tries, found.moves.len, found.state.missing, best.missing });
-        if (found.state.missing >= best.missing) return null;
+        }, r.threads, stopAt(r.io, r.began, total * 0.85), stopAt(r.io, r.began, total * 0.95));
+        if (best.missing > 0) std.debug.print("making room: {d} tries, {d} parts moved, {d} connections missing instead of {d}\n", .{ found.tries, found.moves.len, found.state.missing, best.missing });
+        if (found.shortened > 0) std.debug.print("{d} times a net got rid of a long detour\n", .{found.shortened});
+        if (found.state.missing > best.missing or (found.state.missing == best.missing and found.shortened == 0)) return null;
         try Io.Dir.cwd().writeFile(r.io, .{ .sub_path = r.path, .data = found.state.routed });
         const old = try ar.Board.load(r.arena, found.state.routed, r.rules);
         const new_space = try r.arena.create(ar.Space);
@@ -227,7 +228,7 @@ const Run = struct {
         kept_board.* = try ar.Board.load(r.arena, found.state.source, r.rules);
         new_space.* = try ar.Space.initShifted(r.arena, kept_board, r.config, space.shift);
         const after = try r.route(kept_board, new_space, &old, total);
-        if (after.missing >= best.missing) {
+        if (after.missing > best.missing or (after.missing == best.missing and found.shortened == 0)) {
             new_space.deinit();
             return null;
         }
