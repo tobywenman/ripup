@@ -171,6 +171,21 @@ If connections are still missing at the end, Ripup tries small moves of these pa
 - `classes` keeps tracks from being narrowed further than this from the net's own pads. 0 means nowhere. A low limit can
   leave pads deep under a ball grid unconnected.
 
+### From chip to chip
+
+```zig
+.order = .{ .{ .nets = .{ "DDR4_ADR*" }, .parts = .{ "U1", "U5", "U4", "RN*" }, .stub_mm = 1 } },
+```
+
+Address lines of memory chips have to go from one chip to the next and end at the resistor. Nets listed in `order` are routed
+leg by leg, and each leg keeps clear of the others. It may leave the leg before up to `stub_mm` from the pad. To match every
+leg, use one `match` group for each two parts.
+
+- A leg without a way stays open, as any other way round would break the order.
+- Making room in small boxes, swaps and part moves leave these nets as they are.
+- With `--resume`, tracks that are already there keep their way, even in another order. Take them out first.
+- Differential pairs aren't affected; they always go leg by leg, along the shortest way.
+
 ### Length matching
 
 ```zig
@@ -186,7 +201,8 @@ otherwise, so it only works where there is room. The output lists nets that are 
 - `pair_skew_mm` is how much the two tracks of a pair may differ. This is on by default; 0 turns it off. Pairs that visit
   several chips are matched leg by leg, and each leg counts in the numbers at the end.
 - `match` lists groups of nets. `from` and `to` are the parts to measure between, needed for nets with more than two pads.
-  `longer_mm` makes the whole group longer than its longest net.
+  `longer_mm` makes the whole group longer than its longest net. `length_mm` gives the length to aim for instead, such as
+  that of a clock; nets that are longer already are listed.
   The two nets of a pair in a group only get longer as far as both can.
 - Lengths run from pad to pad, with vias. Their depth comes from the board's stackup, or from its thickness with evenly spaced
   layers if it has none.

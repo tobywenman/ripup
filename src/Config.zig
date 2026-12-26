@@ -32,6 +32,17 @@ pub const Match = struct {
     within_mm: f64 = 0.5,
     /// Makes all of them this much longer than the longest one is.
     longer_mm: ?f64 = null,
+    /// Aim for this length instead of that of the longest. Nets can only be made longer.
+    length_mm: ?f64 = null,
+};
+
+/// Nets that go from part to part in a given order, such as the address lines of memory chips.
+pub const Order = struct {
+    nets: []const []const u8,
+    /// References, such as "U1" or "RN*". A net skips parts that it has no pads on.
+    parts: []const []const u8,
+    /// A track to the next part may leave the one before up to this far from the pad.
+    stub_mm: f64 = 1,
 };
 
 /// Parts that may be moved a little if that makes room for a missing connection.
@@ -81,6 +92,8 @@ pair_skew_mm: f64 = 0.1,
 pair_apart_mm: f64 = 5,
 /// Groups of nets to make equally long.
 match: []const Match = &.{},
+/// Which way round some nets go. Only for nets that are not part of a pair.
+order: []const Order = &.{},
 /// Greatest height of the bumps that make tracks longer.
 bump_mm: f64 = 2,
 /// Route nets that the grid is too coarse for on one of half the spacing, before the rest.
@@ -129,7 +142,8 @@ pub fn check(c: Config) !void {
     if (!positive or c.attempts == 0 or c.max_rounds == 0) return error.BadConfig;
     for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
     for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;
-    for (c.match) |m| if (!(m.within_mm >= 0) or (m.from.len == 0) != (m.to.len == 0)) return error.BadConfig;
+    for (c.match) |m| if (!(m.within_mm >= 0) or (m.from.len == 0) != (m.to.len == 0) or (m.length_mm != null and (m.longer_mm != null or !(m.length_mm.? > 0)))) return error.BadConfig;
+    for (c.order) |o| if (o.parts.len < 2 or !(o.stub_mm >= 0)) return error.BadConfig;
     for (c.movable) |m| if (!(m.within_mm >= 0 and m.near_mm > 0)) return error.BadConfig;
     // The A* estimate assumes that no layer is cheaper than 1.
     for (c.layers) |l| if (l.cost < 1) return error.BadConfig;

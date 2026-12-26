@@ -301,6 +301,11 @@ const Local = struct {
         for (board.nets, fixed, pour, 0..) |net, *f, *z, i| {
             const skip = i == Board.no_net or for (p.config.skip_nets) |name| {
                 if (std.mem.eql(u8, name, net.name)) break true;
+            } else for (p.config.order) |o| {
+                // The boxes don't know which way round a net goes.
+                if (for (o.nets) |glob| {
+                    if (Rules.globMatch(glob, net.name)) break true;
+                } else false) break true;
             } else false;
             z.* = !skip and for (board.zones) |zone| {
                 if (zone.net == i) break true;

@@ -2,6 +2,7 @@
 //! changes during routing, so all attempts share it.
 const std = @import("std");
 const geom = @import("geom.zig");
+const Rules = @import("Rules.zig");
 const Board = @import("Board.zig");
 const Config = @import("Config.zig");
 const pages = @import("pages.zig");
@@ -38,6 +39,7 @@ pub const Terminal = struct {
     /// The copper it is made of, unless there is a lot of it.
     items: []const Board.Item = &.{},
 };
+pub const Order = struct { stops: []const u32 = &.{}, stub_mm: f64 = 0 };
 /// Joins a pad to the grid when no grid point lies inside it.
 pub const Stub = struct { node: u32, to: Point };
 
@@ -77,6 +79,8 @@ lead_kind: []const usize,
 narrow_within: []const f64,
 pours: []const Pour,
 terminals: []const []const Terminal,
+/// Per net: the terminals to visit in turn, if that was asked for.
+orders: []const Order = &.{},
 /// Boxes around each net's pads.
 pads: []const []const geom.Box,
 stubs: std.AutoHashMapUnmanaged(u32, Point),
@@ -725,9 +729,37 @@ fn findTerminals(s: *Space, arena: std.mem.Allocator) !void {
         out.* = terms.items;
     }
     s.terminals = all;
+    s.orders = try s.findOrders(arena);
     for (s.pours) |p| for (all[p.net], 1..) |t, i| for (t.nodes) |node| {
         p.terminal[node] = @intCast(i);
     };
+}
+fn findOrders(s: *const Space, arena: std.mem.Allocator) ![]const Order {
+    const out = try arena.alloc(Order, s.terminals.len);
+    @memset(out, .{});
+    for (out, s.terminals, s.board.nets, s.mate) |*o, terms, net, mate| {
+        if (terms.len < 3 or mate != 0) continue;
+        const rule = for (s.config.order) |x| {
+            if (matchesAny(x.nets, net.name)) break x;
+        } else continue;
+        var stops: std.ArrayList(u32) = .empty;
+        for (rule.parts) |glob| {
+            // Parts that are joined already count as one.
+            const k = for (terms, 0..) |t, i| {
+                if (for (t.parts) |p| {
+                    if (Rules.globMatch(glob, p)) break true;
+                } else false) break i;
+            } else continue;
+            if (std.mem.indexOfScalar(u32, stops.items, @intCast(k)) == null) try stops.append(arena, @intCast(k));
+        }
+        if (stops.items.len > 2) o.* = .{ .stops = stops.items, .stub_mm = rule.stub_mm };
+    }
+    return out;
+}
+fn matchesAny(globs: []const []const u8, name: []const u8) bool {
+    return for (globs) |g| {
+        if (Rules.globMatch(g, name)) break true;
+    } else false;
 }
 /// May the net's tracks be narrower than its class says here?
 pub fn mayNarrow(s: Space, net: u16, node: u32) bool {

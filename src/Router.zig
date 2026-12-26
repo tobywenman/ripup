@@ -292,21 +292,98 @@ const Worker = struct {
         for (kinds, 0..) |k, i| {
             if (std.mem.indexOfScalar(usize, kinds[0..i], k) != null) continue;
             const kind = s.kinds[k];
-            for (w.strokes.items) |*stroke| {
-                var it = s.near(stroke.shape(), s.reachFrom(kind, stroke.half, class.clearance, stroke.drill_r));
-                while (it.next()) |xy| {
-                    var l = stroke.layersFor(kind).iterator(.{});
-                    while (l.next()) |layer| {
-                        const index: u32 = if (kind.what == .via) xy else @intCast(layer * s.area + xy);
-                        if (!w.avoid[k][index]) {
-                            w.avoid[k][index] = true;
-                            try w.avoided.append(r.gpa, .{ .index = index, .len = 1, .kind = @intCast(k) });
-                        }
-                        if (kind.what == .via) break;
-                    }
+            for (w.strokes.items) |*stroke| try w.avoidCopper(k, stroke.shape(), s.reachFrom(kind, stroke.half, class.clearance, stroke.drill_r), stroke.layersFor(kind));
+        }
+    }
+    fn avoidCopper(w: *Worker, k: usize, shape: geom.Shape, reach_mm: f64, layers: Board.LayerSet) !void {
+        const s = w.r.s;
+        const is_via = s.kinds[k].what == .via;
+        var it = s.near(shape, reach_mm);
+        while (it.next()) |xy| {
+            var l = layers.iterator(.{});
+            while (l.next()) |layer| {
+                const index: u32 = if (is_via) xy else @intCast(layer * s.area + xy);
+                if (!w.avoid[k][index]) {
+                    w.avoid[k][index] = true;
+                    try w.avoided.append(w.r.gpa, .{ .index = index, .len = 1, .kind = @intCast(k) });
                 }
+                if (is_via) break;
             }
         }
+    }
+    /// Without a link, there was no way.
+    const Hop = struct { from: u32, to: u32, link: ?Link };
+    /// Joins the net's terminals in the order asked for. Each leg keeps clear of the ones
+    /// before and of the pads whose turn it isn't. Legs without a way stay open, as another way
+    /// round would break the order.
+    fn routeInOrder(w: *Worker, a: std.mem.Allocator, net: u16) ![]const Hop {
+        const r = w.r;
+        const s = r.s;
+        const n = &r.nets[net];
+        const terms = s.terminals[net];
+        const order = s.orders[net];
+        const c = s.board.nets[net].class;
+        const kinds = [_]usize{ s.track_kind[c], s.mid_kind[c], s.neck_kind[c], s.via_kind[c], s.small_kind[c] };
+        var out: std.ArrayList(Hop) = .empty;
+        defer w.forget();
+        for (order.stops[0 .. order.stops.len - 1], order.stops[1..]) |from, to| {
+            const hub = r.middle(terms[from].nodes);
+            var start_nodes: std.ArrayList(u32) = .empty;
+            try start_nodes.appendSlice(a, terms[from].nodes);
+            // The way out of a chip may be shared.
+            for (out.items) |h| if (h.to == from) if (h.link) |link| for (link.nodes) |node| {
+                if (s.point(node).sub(hub).len() <= order.stub_mm) try start_nodes.append(a, node);
+            };
+            w.forget();
+            try w.keepAway(net, &kinds);
+            // Leaving is only possible where the leg before is ignored.
+            for (w.avoided.items) |x| if (s.point(x.index).sub(hub).len() <= order.stub_mm) {
+                w.avoid[x.kind][x.index] = false;
+            };
+            for (order.stops) |other| if (other != from and other != to) for (terms[other].items) |item| for (item.shapes) |shape| for (kinds, 0..) |k, i| {
+                if (std.mem.indexOfScalar(usize, kinds[0..i], k) == null) try w.avoidCopper(k, shape, s.kinds[k].r + s.board.classOf(net).clearance, item.layers);
+            };
+            w.newLabels();
+            var two: [2]Piece = .{ .{ .nodes = start_nodes, .box = r.bounds(start_nodes.items) }, .{ .nodes = .empty, .box = r.bounds(terms[to].nodes) } };
+            try two[1].nodes.appendSlice(a, terms[to].nodes);
+            for (two, 0..) |p, i| for (p.nodes.items) |node| w.setLabel(node, @intCast(i));
+            const link = w.findPath(net, &two, 0, if (r.strict) 1_000_000 else std.math.maxInt(usize)) catch |e| switch (e) {
+                error.LongSearch => null,
+                else => return e,
+            };
+            if (link) |l| try w.addLink(n, l) else try n.gaps.append(w.arena.allocator(), terms[to].nodes[0]);
+            try out.append(a, .{ .from = from, .to = to, .link = link });
+        }
+        return out.items;
+    }
+    fn addLink(w: *Worker, n: *Net, link: Link) !void {
+        const area = w.r.s.area;
+        try n.links.append(w.arena.allocator(), link);
+        for (link.nodes[0 .. link.nodes.len - 1], link.nodes[1..]) |b, c| {
+            if (b % area == c % area) try n.vias.append(w.arena.allocator(), b % area);
+        }
+    }
+    fn newLabels(w: *Worker) void {
+        if (w.labels == std.math.maxInt(u16)) {
+            @memset(w.label, .{ .of = 0, .piece = 0 });
+            w.labels = 0;
+        }
+        w.labels += 1;
+    }
+    /// Makes one piece of two and the link between them. Returns which one is left.
+    fn merge(w: *Worker, a: std.mem.Allocator, pieces: []Piece, one: usize, two: usize, link: ?Link) !usize {
+        const keep = if (pieces[two].nodes.items.len > pieces[one].nodes.items.len) two else one;
+        const gone = if (keep == two) one else two;
+        const into = &pieces[keep];
+        const way: []const u32 = if (link) |l| l.nodes else &.{};
+        for ([_][]const u32{ way, pieces[gone].nodes.items }) |nodes| for (nodes) |node| {
+            if (w.labelOf(node) == @as(u16, @intCast(keep))) continue;
+            w.setLabel(node, @intCast(keep));
+            try into.nodes.append(a, node);
+        };
+        into.box = into.box.with(pieces[gone].box).with(w.r.bounds(way));
+        pieces[gone].nodes = .empty;
+        return keep;
     }
     pub fn forget(w: *Worker) void {
         for (w.avoided.items) |p| w.avoid[p.kind][p.index] = false;
@@ -573,12 +650,9 @@ const Worker = struct {
         const a = temp.allocator();
         const n = &r.nets[net];
 
+        const hops = if (r.s.orders[net].stops.len > 0 and n.pour == null and n.wires.len == 0) try w.routeInOrder(a, net) else &.{};
         var pieces: std.ArrayList(Piece) = .empty;
-        if (w.labels == std.math.maxInt(u16)) {
-            @memset(w.label, .{ .of = 0, .piece = 0 });
-            w.labels = 0;
-        }
-        w.labels += 1;
+        w.newLabels();
         for (r.s.terminals[net]) |t| {
             if (n.pour) |p| {
                 if (w.labelOf(t.nodes[0]) != null) continue; // the pour already joins it to another
@@ -603,6 +677,13 @@ const Worker = struct {
 
         var left = pieces.items.len;
         var current: usize = 0;
+        for (hops) |h| {
+            const one = w.labelOf(r.s.terminals[net][h.from].nodes[0]).?;
+            const two = w.labelOf(r.s.terminals[net][h.to].nodes[0]).?;
+            if (one == two) continue;
+            current = try w.merge(a, pieces.items, one, two, h.link);
+            left -= 1;
+        }
         while (left > 1) {
             // Link small islands to big ones; grow other nets outward from one pad.
             if (n.pour != null or pieces.items[current].nodes.items.len == 0) {
@@ -628,22 +709,9 @@ const Worker = struct {
                 pieces.items[current].nodes = .empty;
                 continue;
             };
-            try n.links.append(w.arena.allocator(), link);
-            for (link.nodes[0 .. link.nodes.len - 1], link.nodes[1..]) |b, c| {
-                if (b % r.s.area == c % r.s.area) try n.vias.append(w.arena.allocator(), b % r.s.area);
-            }
+            try w.addLink(n, link);
             const hit = w.labelOf(link.nodes[link.nodes.len - 1]).?;
-            const keep = if (pieces.items[hit].nodes.items.len > pieces.items[current].nodes.items.len) hit else current;
-            const gone = if (keep == hit) current else hit;
-            const into = &pieces.items[keep];
-            for ([_][]const u32{ link.nodes, pieces.items[gone].nodes.items }) |nodes| for (nodes) |node| {
-                if (w.labelOf(node) == @as(u16, @intCast(keep))) continue;
-                w.setLabel(node, @intCast(keep));
-                try into.nodes.append(a, node);
-            };
-            into.box = into.box.with(pieces.items[gone].box).with(r.bounds(link.nodes));
-            pieces.items[gone].nodes = .empty;
-            current = keep;
+            current = try w.merge(a, pieces.items, current, hit, link);
         }
         n.routed = true;
     }

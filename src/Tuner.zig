@@ -38,6 +38,8 @@ paths: std.AutoHashMapUnmanaged(u16, Path) = .empty,
 report: Report = .{},
 misses: std.ArrayList(Report.Miss) = .empty,
 unmeasured: std.ArrayList(u16) = .empty,
+/// Between which terminals the path of a net was measured.
+measured: std.AutoHashMapUnmanaged(u16, [2]usize) = .empty,
 
 pub fn run(r: *Router, a: std.mem.Allocator) !Report {
     var t: Tuner = .{ .r = r, .a = a };
@@ -58,10 +60,12 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
             } else continue;
             const net: u16 = @intCast(i);
             // With parts given, measure between those, unless an earlier group has done this net.
-            const done = if (t.paths.get(net)) |p| m.from.len == 0 or p.lengthened else false;
+            const ends = t.endsOf(net, m.from, m.to);
+            const same = if (t.measured.get(net)) |x| (if (ends) |e| x[0] == e[0] and x[1] == e[1] else false) else false;
+            const done = if (t.paths.get(net)) |p| m.from.len == 0 or (p.lengthened and same) else false;
             if (!done) {
                 _ = t.paths.remove(net);
-                if (n.active) if (t.endsOf(net, m.from, m.to)) |ends| try t.trace(net, ends[0], ends[1]);
+                if (n.active) if (ends) |e| try t.trace(net, e[0], e[1]);
                 if (!t.paths.contains(net)) {
                     try t.unmeasured.append(a, net);
                     continue;
@@ -69,13 +73,13 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
             }
             try group.append(a, net);
         }
-        try t.match(group.items, m.within_mm, m.longer_mm);
+        try t.match(group.items, m.within_mm, m.longer_mm, m.length_mm);
     }
     // Pairs come last, as they have to match more closely than groups.
     if (s.config.pair_skew_mm > 0) for (r.nets) |n| if (n.unit.len == 2) {
         const legs = try r.workers[0].legs(a, n.unit);
         if (legs.len < 2) {
-            try t.match(n.unit, s.config.pair_skew_mm, null);
+            try t.match(n.unit, s.config.pair_skew_mm, null, null);
             continue;
         }
         // Between chips each stretch has to match, not just the sum.
@@ -85,7 +89,7 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
                 try t.trace(net, leg[0].terms[i], leg[1].terms[i]);
                 if (!t.paths.contains(net) and std.mem.indexOfScalar(u16, t.unmeasured.items, net) == null) try t.unmeasured.append(a, net);
             }
-            try t.match(n.unit, s.config.pair_skew_mm, null);
+            try t.match(n.unit, s.config.pair_skew_mm, null, null);
         }
     };
     t.report.misses = t.misses.items;
@@ -104,17 +108,18 @@ fn endsOf(t: *Tuner, net: u16, from: []const u8, to: []const u8) ?[2]usize {
     return if (out[0] != null and out[1] != null and out[0].? != out[1].?) .{ out[0].?, out[1].? } else null;
 }
 
-/// Gives all nets the length of the longest, or as much of it as there is room for.
-fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64) !void {
+/// Gives all nets the length of the longest, or `exact`, or as much of it as there is room for.
+fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64, exact: ?f64) !void {
     var target: f64 = 0;
     var count: usize = 0;
     for (nets) |net| if (t.paths.get(net)) |p| {
         target = @max(target, p.length);
         count += 1;
     };
-    if (count < 2) return;
-    target += longer orelse 0;
-    const alone = nets.len == 2 and longer == null;
+    if (count < @as(usize, if (exact == null) 2 else 1)) return;
+    target = exact orelse target + (longer orelse 0);
+    const group = nets.len > 2 or longer != null or exact != null;
+    const alone = !group;
     var worst: Report.Miss = .{ .net = 0, .short_by = 0 };
     for (nets, 0..) |net, i| {
         const p = t.paths.getPtr(net) orelse continue;
@@ -122,14 +127,14 @@ fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64) !void {
         const both = !alone and t.r.s.config.pair_skew_mm > 0 and mate != 0 and t.paths.contains(mate) and std.mem.indexOfScalar(u16, nets, mate) != null;
         if (both) {
             if (std.mem.indexOfScalar(u16, nets[0..i], mate) == null) try t.matchPair(.{ net, mate }, target, within);
-        } else if (p.changed or target - p.length > within) try t.lengthen(net, p, target - p.length);
+        } else if (p.changed or target - p.length > within) try t.lengthen(net, p, @max(0, target - p.length));
         const short = target - p.length;
-        if (nets.len > 2 or longer != null) {
+        if (group) {
             t.report.compared += 1;
-            if (short <= within + 1e-6) t.report.matched += 1 else try t.misses.append(t.a, .{ .net = net, .short_by = short });
+            if (@abs(short) <= within + 1e-6) t.report.matched += 1 else try t.misses.append(t.a, .{ .net = net, .short_by = short });
         } else if (short > worst.short_by) worst = .{ .net = net, .short_by = short };
     }
-    if (nets.len > 2 or longer != null) return;
+    if (group) return;
     t.report.compared += 1;
     if (worst.short_by <= within + 1e-6) t.report.matched += 1 else try t.misses.append(t.a, worst);
 }
@@ -169,6 +174,7 @@ const Edge = struct {
 
 /// Finds the way between two of the net's terminals. Nets with a gap on the way are left out.
 fn trace(t: *Tuner, net: u16, from: usize, to: usize) !void {
+    try t.measured.put(t.a, net, .{ from, to });
     try t.traceWith(net, from, to, false);
     // Perhaps some tracks are joined off their centre lines.
     if (!t.paths.contains(net)) try t.traceWith(net, from, to, true);

@@ -962,3 +962,66 @@ test "a net that goes a long way round gets a shorter way" {
         if (detour == 15) try testing.expect(length < 12) else try testing.expect(length > 49);
     }
 }
+
+test "a net goes from part to part in the order asked for" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The straight way to U5 leads past U4.
+    const source =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 5 15) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0")))
+        \\  (footprint "b" (layer "F.Cu") (at 15 15) (property "Reference" "U4") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0")))
+        \\  (footprint "c" (layer "F.Cu") (at 25 15) (property "Reference" "U5") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0")))
+        \\  (footprint "d" (layer "F.Cu") (at 15 20) (property "Reference" "R7") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0"))))
+    ;
+    const b = try loadBoard(a, source);
+    for ([_]bool{ false, true }) |ordered| {
+        const config: ar.Config = .{ .order = if (ordered) &.{.{ .nets = &.{"A*"}, .parts = &.{ "U1", "U5", "U4", "R*" } }} else &.{} };
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+        defer r.deinit();
+        const result = try r.run();
+        try testing.expectEqual(0, result.missing);
+        var out: std.Io.Writer.Allocating = .init(a);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+        const length = lengthOf(try loadBoard(a, out.written()), "A0");
+        // 20 mm to U5, 10 back to U4 and 5 to R7, instead of 20 in a line and 5.
+        if (ordered) try testing.expect(length > 34 and length < 40) else try testing.expect(length < 26);
+    }
+}
+
+test "a net is made as long as asked for" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 60 30) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 5 15) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0")))
+        \\  (footprint "b" (layer "F.Cu") (at 25 15) (property "Reference" "U5") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0")))
+        \\  (footprint "c" (layer "F.Cu") (at 45 15) (property "Reference" "U4") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0"))))
+    ;
+    const b = try loadBoard(a, source);
+    const config: ar.Config = .{
+        .order = &.{.{ .nets = &.{"A*"}, .parts = &.{ "U1", "U5", "U4" } }},
+        .match = &.{
+            .{ .nets = &.{"A*"}, .from = "U1", .to = "U5", .within_mm = 0.05, .length_mm = 26 },
+            .{ .nets = &.{"A*"}, .from = "U5", .to = "U4", .within_mm = 0.05, .length_mm = 23 },
+        },
+    };
+    var s = try ar.Space.init(a, &b, &config, null);
+    defer s.deinit();
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+    defer r.deinit();
+    const result = try r.run();
+    try testing.expectEqual(0, result.missing);
+    try testing.expectEqual(2, result.lengths.matched);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+    // Within the pads, the way to the middle counts even where there is no track.
+    const length = lengthOf(try loadBoard(a, out.written()), "A0");
+    try testing.expect(length > 48.2 and length < 49.1);
+}
