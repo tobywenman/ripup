@@ -12,6 +12,8 @@ const pages = @import("pages.zig");
 const pair = @import("pair.zig");
 const Wire = pair.Wire;
 const Tuner = @import("Tuner.zig");
+const Resume = @import("Resume.zig");
+const Nearby = @import("Nearby.zig");
 const Router = @This();
 
 /// Grid nodes from one piece of copper to another. A change of layer is a via.
@@ -34,8 +36,11 @@ pub const Result = struct {
     links: []const []const Link,
     /// Per net: its half of a differential pair.
     wires: []const ?Wire,
-    /// Per net: all its tracks and vias if some of them were made longer. Replaces the others.
+    /// Per net: all its tracks and vias, if they are not all on the grid because some were made
+    /// longer, or come from an earlier result. Replaces the others.
     tuned: []const ?[]const Stroke,
+    /// How many of the nets that were complete in an earlier result were rerouted.
+    moved: u32 = 0,
     lengths: Tuner.Report = .{},
     /// Connections that could not be made.
     missing: usize,
@@ -86,6 +91,7 @@ const Net = struct {
     vias: std.ArrayList(u32) = .empty,
     gaps: std.ArrayList(u32) = .empty,
     wire: ?Wire = null,
+    /// See `Result.tuned`.
     tuned: ?[]const Stroke = null,
     /// The nets that are routed together with this one, itself first. Empty for the second
     /// net of a pair, which goes with the first.
@@ -145,7 +151,15 @@ history: [][]u16,
 clash_cost: f32,
 /// Clashes are forbidden, not just expensive.
 strict: bool = false,
+/// Search fast rather than for the very best path, and give up long searches for a free one.
+quick: bool = false,
 show_progress: bool = false,
+/// Earlier tracks to start from.
+resumed: ?*const Resume = null,
+/// Nets that are missing connections already and are not worth another try now.
+given_up: []const u16 = &.{},
+/// Only kept when there are such tracks.
+nearby: ?Nearby = null,
 stop: ?Stop = null,
 
 workers: []Worker,
@@ -335,11 +349,14 @@ const Worker = struct {
             const p = s.point(xy);
             const cost: f32 = @floatCast(apart * p.sub(ends[0].at).len() + w.viasTo(ends[0], l));
             w.at[node] = .{ .cost = cost, .seen = w.search, .from = start };
-            try w.queue.push(r.gpa, .{ .f = cost + atLeast(p, ends[1].at, fan), .cost = cost, .node = node });
+            try w.queue.push(r.gpa, .{ .f = cost + r.pull() * atLeast(p, ends[1].at, fan), .cost = cost, .node = node });
         };
         var best: struct { cost: f64 = std.math.inf(f64), node: u32 = 0 } = .{};
+        var steps: usize = 0;
         while (w.queue.pop()) |open| {
             if (open.f >= best.cost) break;
+            steps += 1;
+            if (r.quick and steps > 500_000) break;
             const node = open.node;
             const base = w.at[node].cost;
             if (open.cost > base) continue;
@@ -365,7 +382,7 @@ const Worker = struct {
                 }
                 if (w.known(next, cost)) continue;
                 w.at[next] = .{ .cost = cost, .seen = w.search, .from = @intCast(d) };
-                try w.queue.push(r.gpa, .{ .f = cost + atLeast(s.point(next), ends[1].at, fan), .cost = cost, .node = next });
+                try w.queue.push(r.gpa, .{ .f = cost + r.pull() * atLeast(s.point(next), ends[1].at, fan), .cost = cost, .node = next });
             }
         }
         if (best.cost == std.math.inf(f64)) return null;
@@ -553,7 +570,7 @@ const Worker = struct {
             }
             left -= 1;
             const found = w.findPath(net, pieces.items, @intCast(current), if ((r.strict and n.pour == null) or w.avoided.items.len > 0) 200_000 else std.math.maxInt(usize)) catch |e| switch (e) {
-                error.LongSearch => if (n.wire != null) null else if (try w.shutIn(a, net, pieces.items)) |p| {
+                error.LongSearch => if (n.wire != null or (r.quick and r.strict)) null else if (try w.shutIn(a, net, pieces.items)) |p| {
                     try n.gaps.append(w.arena.allocator(), pieces.items[p].nodes.items[0]);
                     for (pieces.items[p].nodes.items) |node| w.label[node].of = 0;
                     pieces.items[p].nodes = .empty;
@@ -723,6 +740,7 @@ const Worker = struct {
         const g: f32 = @floatCast(s.grid);
         const history_cost = s.config.history_cost;
         const estimate = r.nets[net].pour == null;
+        const weight = r.pull();
         w.newSearch();
         w.queue.clearRetainingCapacity();
         for (pieces[source].nodes.items) |node| {
@@ -732,7 +750,7 @@ const Worker = struct {
             if (special and w.avoid[nk][node]) continue;
             if (w.at[node].seen == w.search) continue;
             w.at[node] = .{ .cost = 0, .seen = w.search, .from = start };
-            try w.queue.push(r.gpa, .{ .f = if (estimate) w.toGo(pieces, source, node) else 0, .cost = 0, .node = node });
+            try w.queue.push(r.gpa, .{ .f = if (estimate) weight * w.toGo(pieces, source, node) else 0, .cost = 0, .node = node });
         }
         var steps: usize = 0;
         while (w.queue.pop()) |open| {
@@ -819,7 +837,7 @@ const Worker = struct {
         const r = w.r;
         if (w.known(node, cost)) return;
         w.at[node] = .{ .cost = cost, .seen = w.search, .from = from, .size = size };
-        try w.queue.push(r.gpa, .{ .f = cost + if (estimate) w.toGo(pieces, source, node) else 0, .cost = cost, .node = node });
+        try w.queue.push(r.gpa, .{ .f = cost + if (estimate) w.r.pull() * w.toGo(pieces, source, node) else 0, .cost = cost, .node = node });
     }
 
     /// Lower bound on the cost from a node to the nearest other piece.
@@ -934,6 +952,7 @@ pub fn deinit(r: *Router) void {
         pages.free(u16, h);
     }
     pages.free(bool, r.marks);
+    if (r.nearby) |*n| n.deinit();
     for (r.nets) |*n| n.spots.deinit(r.gpa);
     r.strokes.deinit(r.gpa);
     r.points.deinit(r.gpa);
@@ -1050,6 +1069,14 @@ fn copyWire(a: std.mem.Allocator, x: Wire) !Wire {
     return out;
 }
 
+/// The tracks that a net would get with no other net's new tracks around.
+pub fn wayOf(r: *Router, a: std.mem.Allocator, net: u16) ![]const Stroke {
+    try r.workers[0].route(net);
+    try r.strokesOf(net, &r.strokes);
+    r.ripUpOne(net);
+    return a.dupe(Stroke, r.strokes.items);
+}
+
 /// Nets that can't be connected even while no other net is in the way.
 pub fn unroutable(r: *Router) ![]const u16 {
     var nets: std.ArrayList(u16) = .empty;
@@ -1077,6 +1104,28 @@ pub fn run(r: *Router) !Result {
 
     var round: u32 = 0;
     var left = order.items.len;
+    const before: ?Result = if (r.resumed) |x| try r.takeOver(x, pours.items) else null;
+    if (before) |b| {
+        // Everything that is finished stays unless it is in the way.
+        r.strict = true;
+        if (b.missing > 0) {
+            var open: std.ArrayList(u16) = .empty;
+            for (order.items) |net| if (!r.nets[net].routed and !r.gaveUp(net)) try open.append(r.arena, net);
+            random.shuffle(u16, open.items);
+            for (open.items) |net| {
+                const was = r.old(net);
+                r.ripUp(net);
+                try r.workers[0].routeUnit(net);
+                if (r.missingIn(net) > was.missing) try r.restore(net, was) else try r.occupy(net);
+            }
+            try r.reroute(pours.items, false, 1, null);
+            try r.tidy();
+            if (r.show_progress) std.debug.print("  room left for some: {d} connections missing\n", .{(try r.result(0)).missing});
+            try r.repair(order.items, pours.items);
+        }
+        const now = try r.result(0);
+        return r.finish(if (b.missing <= now.missing) b else now, pours.items);
+    }
     while (round < r.s.config.max_rounds) {
         random.shuffle(u16, order.items);
         try r.reroute(order.items, round > 0, r.batchSize(left), Stop.negotiation);
@@ -1124,15 +1173,47 @@ pub fn run(r: *Router) !Result {
         if (!now.betterThan(last)) break;
         last = now;
     }
-    if (r.s.config.match.len > 0 or (r.s.config.pair_skew_mm > 0 and best.pairs > 0)) try r.tune(&best, pours.items);
+    return r.finish(best, pours.items);
+}
+fn finish(r: *Router, found: Result, pours: []const u16) !Result {
+    r.strict = true;
+    var best = found;
+    if (r.resumed) |x| for (x.routes, best.tuned) |route, now| {
+        best.moved += @intFromBool(route.state == .kept and now == null);
+    };
+    const moved = best.moved;
+    if (r.s.config.match.len > 0 or (r.s.config.pair_skew_mm > 0 and best.pairs > 0)) try r.tune(&best, pours);
+    best.moved = moved;
     return best;
+}
+
+/// Puts the tracks of an earlier result in place. Returns what that makes, with only the
+/// pours linked up.
+fn takeOver(r: *Router, from: *const Resume, pours: []const u16) !Result {
+    r.nearby = try .init(r.gpa, r.s);
+    for (r.nets, from.routes, 0..) |*n, route, i| {
+        if (!n.active or n.pour != null) continue;
+        if (route.strokes.len > 0) n.tuned = route.strokes;
+        n.gaps = .fromOwnedSlice(try r.arena.dupe(u32, route.gaps));
+        try r.occupyOne(@intCast(i));
+    }
+    for (r.nets) |n| if (n.unit.len > 0 and n.pour == null) {
+        var whole = true;
+        for (n.unit) |m| whole = whole and from.routes[m].state == .kept;
+        for (n.unit) |m| r.nets[m].routed = whole;
+    };
+    r.strict = true;
+    try r.reroute(pours, false, 1, null);
+    r.strict = false;
+    return r.result(0);
 }
 
 /// Evens out the lengths of nets that belong together, starting from the best result.
 fn tune(r: *Router, best: *Result, pours: []const u16) !void {
     for (r.nets, 0..) |_, i| r.ripUpOne(@intCast(i));
-    for (r.nets, best.links, best.gaps, best.wires, 0..) |*n, links, gaps, wire, i| {
+    for (r.nets, best.links, best.gaps, best.wires, best.tuned, 0..) |*n, links, gaps, wire, tuned, i| {
         if (!n.active) continue;
+        n.tuned = tuned;
         n.links = .fromOwnedSlice(try r.arena.dupe(Link, links));
         n.gaps = .fromOwnedSlice(try r.arena.dupe(u32, gaps));
         n.wire = wire;
@@ -1161,6 +1242,7 @@ const Old = struct {
     links: [2][]const Link = @splat(&.{}),
     gaps: [2][]const u32 = @splat(&.{}),
     wires: [2]?Wire = @splat(null),
+    tuned: [2]?[]const Stroke = @splat(null),
     missing: usize = 0,
     cost: f64 = 0,
 };
@@ -1171,10 +1253,148 @@ fn old(r: *Router, net: u16) Old {
         out.links[i] = n.links.items;
         out.gaps[i] = n.gaps.items;
         out.wires[i] = n.wire;
+        out.tuned[i] = n.tuned;
         out.missing += n.gaps.items.len;
-        out.cost += r.netCost(m, n.links.items, n.wire).cost;
+        out.cost += r.netCost(m, n.links.items, n.wire, n.tuned).cost;
     }
     return out;
+}
+
+/// Goes on from a result with gaps: takes the missing connections one at a time and makes
+/// room for each by rerouting just the nets in its way, and those in the way of these. Only
+/// keeps changes that leave fewer gaps, so that things never get worse.
+fn repair(r: *Router, nets: []const u16, pours: []const u16) !void {
+    const random = r.rng.random();
+    if (r.nearby == null) {
+        r.nearby = try .init(r.gpa, r.s);
+        for (r.nets, 0..) |n, i| if (n.active) {
+            try r.strokesOf(@intCast(i), &r.strokes);
+            try r.nearby.?.add(@intCast(i), r.strokes.items);
+        };
+    }
+    var todo: std.ArrayList(u16) = .empty;
+    defer todo.deinit(r.gpa);
+    var idle: u32 = 0;
+    // Long chains of nets pushing each other take time and seldom end well. Leave them for later.
+    var effort: Effort = .{ .steps = 10, .price = 40 };
+    while (idle < r.s.config.repair_passes) {
+        todo.clearRetainingCapacity();
+        for (nets) |net| if (r.nets[net].pour == null and r.missingIn(net) > 0 and !r.gaveUp(net)) try todo.append(r.gpa, net);
+        if (todo.items.len == 0) return;
+        random.shuffle(u16, todo.items);
+        idle += 1;
+        defer if (idle > 0) {
+            effort.steps = @min(80, 2 * effort.steps);
+            effort.price = if (effort.price == 40) 15 else 40;
+        };
+        for (todo.items) |net| {
+            if (r.stop) |s| if (s.cleanup()) return;
+            if (r.missingIn(net) > 0 and try r.makeRoom(net, pours, effort)) idle = 0;
+            try r.tidy();
+        }
+        if (r.show_progress) {
+            var missing: usize = 0;
+            for (r.nets) |n| missing += n.gaps.items.len;
+            std.debug.print("  repair: {d} connections missing\n", .{missing});
+        }
+    }
+}
+fn gaveUp(r: *Router, net: u16) bool {
+    for (r.nets[net].unit) |m| if (std.mem.indexOfScalar(u16, r.given_up, m) != null) return true;
+    return false;
+}
+fn missingIn(r: *Router, net: u16) usize {
+    var n: usize = 0;
+    for (r.nets[net].unit) |m| n += r.nets[m].gaps.items.len;
+    return n;
+}
+
+/// How long a chain of nets may get, and the price of going through one. A high price moves few
+/// nets, a low one finds more ways.
+const Effort = struct { steps: u32, price: f32 };
+
+/// One step of `repair`. Returns false, with everything as it was, if it didn't help.
+fn makeRoom(r: *Router, first: u16, pours: []const u16, effort: Effort) !bool {
+    var olds: std.AutoArrayHashMapUnmanaged(u16, Old) = .empty;
+    defer olds.deinit(r.gpa);
+    var queue: std.ArrayList(u16) = .empty;
+    defer queue.deinit(r.gpa);
+    var hit: std.AutoArrayHashMapUnmanaged(u16, void) = .empty;
+    defer hit.deinit(r.gpa);
+    r.quick = true;
+    defer {
+        r.quick = false;
+        r.strict = true;
+    }
+
+    try queue.append(r.gpa, first);
+    r.clash_cost = effort.price;
+    var steps: u32 = 0;
+    var next: usize = 0;
+    try olds.put(r.gpa, first, r.old(first));
+    r.ripUp(first);
+    var batch: std.ArrayList(u16) = .empty;
+    defer batch.deinit(r.gpa);
+    const done = while (next < queue.items.len) {
+        // Those that still find a free path. Side by side, so two may want the same place.
+        r.strict = true;
+        batch.clearRetainingCapacity();
+        try batch.appendSlice(r.gpa, queue.items[next..]);
+        queue.shrinkRetainingCapacity(next);
+        try r.routeAll(batch.items, false);
+        for (batch.items) |net| {
+            if (r.missingIn(net) == 0) {
+                try r.occupy(net);
+                if (!r.clashes(net, false)) continue;
+            }
+            r.ripUp(net);
+            try queue.append(r.gpa, net);
+        }
+        if (next == queue.items.len) break true;
+        steps += 1;
+        if (steps > effort.steps or olds.count() > 2 * effort.steps) break false;
+        if (r.stop) |s| if (s.cleanup()) break false;
+        // No room for the next, so go through others, and reroute those.
+        const net = queue.items[next];
+        next += 1;
+        r.strict = false;
+        try r.workers[0].routeUnit(net);
+        r.strict = true;
+        try r.occupy(net);
+        // Make these places a lot dearer, or two nets push each other to and fro.
+        for (0..5) |_| _ = r.clashes(net, true);
+        r.clash_cost = @min(1000, r.clash_cost * 1.2);
+        hit.clearRetainingCapacity();
+        for (r.nets[net].unit) |m| {
+            try r.strokesOf(m, &r.strokes);
+            try r.nearby.?.clashing(r.gpa, m, r.s.mate[m], r.strokes.items, &hit);
+        }
+        for (hit.keys()) |x| {
+            const other = if (r.nets[x].unit.len > 0) x else r.s.mate[x];
+            const old_one = try olds.getOrPut(r.gpa, other);
+            if (!old_one.found_existing) old_one.value_ptr.* = r.old(other);
+            if (std.mem.indexOfScalar(u16, queue.items[next..], other) == null) try queue.append(r.gpa, other);
+            r.ripUp(other);
+        }
+    } else true;
+    // The pours have to get by with what is left.
+    if (done) for (pours) |net| {
+        const seen = try olds.getOrPut(r.gpa, net);
+        if (!seen.found_existing) seen.value_ptr.* = r.old(net);
+        r.ripUp(net);
+        try r.workers[0].routeUnit(net);
+        try r.occupy(net);
+    };
+    var before: usize = 0;
+    var now: usize = 0;
+    for (olds.keys(), olds.values()) |net, x| {
+        before += x.missing;
+        now += r.missingIn(net);
+    }
+    if (done and now < before) return true;
+    for (olds.keys()) |net| r.ripUp(net);
+    for (olds.keys(), olds.values()) |net, x| try r.restore(net, x);
+    return false;
 }
 
 /// Reroutes every net without a pour and keeps the new path if it is no worse.
@@ -1232,13 +1452,13 @@ fn result(r: *Router, rounds: u32) !Result {
         gap.* = try r.arena.dupe(u32, n.gaps.items);
         l.* = try copyLinks(r.arena, n.links.items);
         wire.* = if (n.wire) |x| try copyWire(r.arena, x) else null;
-        const c = r.netCost(@intCast(i), l.*, n.wire);
+        const c = r.netCost(@intCast(i), l.*, n.wire, n.tuned);
         if (r.isPaired(@intCast(i))) {
             in_pairs += c.length;
             side_by_side += c.wire;
             if (n.unit.len > 0) {
                 out.pairs += 1;
-                out.coupled += @intFromBool(n.wire != null);
+                out.coupled += @intFromBool(c.wire > 0);
             }
         }
         out.missing += gap.len;
@@ -1255,7 +1475,8 @@ fn isPaired(r: *Router, net: u16) bool {
 }
 
 /// `length` includes the `wire`.
-fn netCost(r: *Router, net: u16, links: []const Link, wire: ?Wire) struct { cost: f64, vias: u32, length: f64, wire: f64 } {
+fn netCost(r: *Router, net: u16, links: []const Link, wire: ?Wire, tuned: ?[]const Stroke) struct { cost: f64, vias: u32, length: f64, wire: f64 } {
+    if (tuned) |x| return r.strokesCost(net, wire, x);
     const apart: f64 = if (r.isPaired(net)) r.s.config.pair_split_cost else 1;
     var cost: f64 = 0;
     var vias: u32 = 0;
@@ -1278,6 +1499,54 @@ fn netCost(r: *Router, net: u16, links: []const Link, wire: ?Wire) struct { cost
     return .{ .cost = cost, .vias = vias, .length = length + beside, .wire = beside };
 }
 
+fn strokesCost(r: *Router, net: u16, wire: ?Wire, strokes: []const Stroke) @TypeOf(r.netCost(net, &.{}, null, null)) {
+    const s = r.s;
+    const paired = r.isPaired(net);
+    const class = s.board.classOf(net);
+    var out: @TypeOf(r.netCost(net, &.{}, null, null)) = .{ .cost = 0, .vias = 0, .length = 0, .wire = 0 };
+    for (strokes) |x| if (x.layer) |layer| {
+        const len = x.pts[1].sub(x.pts[0]).len();
+        var beside: f64 = 0;
+        if (paired and wire == null) if (r.nets[s.mate[net]].tuned) |others| for (others) |y|
+            if (y.layer != null and y.layer.? == layer) {
+                beside += besideFor(x.pts, y.pts, class.pair_width + class.pair_gap);
+            };
+        beside = @min(beside, len);
+        out.length += len;
+        out.wire += beside;
+        const size: Size = if (x.half < s.width(net, .mid) / 2 - 1e-6) .narrow else if (x.half < s.width(net, .full) / 2 - 1e-6) .mid else .full;
+        const apart: f64 = if (paired) s.config.pair_split_cost else 1;
+        out.cost += (beside + (len - beside) * r.factor(size) * apart) * s.layer_cost[layer];
+    } else {
+        out.vias += 1;
+        out.cost += s.config.via_cost * r.factor(if (x.half < s.viaKind(net, .full).r - 1e-6) .narrow else .full);
+    };
+    if (wire) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |a, b| {
+        out.wire += a.sub(b).len();
+    };
+    return out;
+}
+/// For what length does `b` run along `a` at this distance?
+fn besideFor(a: [2]Point, b: [2]Point, distance: f64) f64 {
+    const u = a[1].sub(a[0]);
+    const v = b[1].sub(b[0]);
+    const len = u.len();
+    if (len < 1e-6 or v.len() < 1e-6) return 0;
+    if (@abs(u.x * v.y - u.y * v.x) > 1e-4 * len) return 0;
+    var at: [2]f64 = undefined;
+    for (b, &at) |p, *f| {
+        const d = p.sub(a[0]);
+        f.* = (d.x * u.x + d.y * u.y) / len;
+        if (@abs(@abs(d.x * u.y - d.y * u.x) / len - distance) > 1e-4) return 0;
+    }
+    return @max(0, @min(len, @max(at[0], at[1])) - @max(0, @min(at[0], at[1])));
+}
+
+/// More than 1 makes searches head straight for the target, which looks at far fewer places
+/// but may miss the cheapest path.
+fn pull(r: *Router) f32 {
+    return if (r.quick) 3 else 1;
+}
 /// Price of copper of this size, relative to full size.
 fn factor(r: *Router, size: Size) f32 {
     return switch (size) {
@@ -1310,6 +1579,7 @@ pub fn freeOne(r: *Router, net: u16) void {
         u.* -= 1;
     };
     n.spots.clearRetainingCapacity();
+    if (r.nearby) |*x| x.remove(net);
 }
 fn ripUpOne(r: *Router, net: u16) void {
     r.freeOne(net);
@@ -1330,6 +1600,7 @@ fn restore(r: *Router, net: u16, before: Old) !void {
         n.links = .fromOwnedSlice(try a.dupe(Link, before.links[i]));
         n.gaps = .fromOwnedSlice(try a.dupe(u32, before.gaps[i]));
         n.wire = before.wires[i];
+        n.tuned = before.tuned[i];
         n.routed = true;
     }
     try r.occupy(net);
@@ -1364,6 +1635,8 @@ fn clashesOne(r: *Router, net: u16, raise: bool) bool {
         found = true;
         if (raise) r.history[r.s.pair_kind[class]][node] +|= 1;
     };
+    // These are not on the grid, so measure.
+    if (n.tuned) |strokes| if (r.nearby) |near| for (strokes) |x| if (near.clash(net, r.s.mate[net], x) != null) return true;
     return found;
 }
 /// Does another net keep this place? The net itself counts as one user of its own path. The
@@ -1379,7 +1652,7 @@ fn isTaken(r: *Router, net: u16, kind: usize, index: u32) bool {
 }
 
 /// All of the net's new tracks and vias.
-fn strokesOf(r: *Router, net: u16, out: *std.ArrayList(Stroke)) !void {
+pub fn strokesOf(r: *Router, net: u16, out: *std.ArrayList(Stroke)) !void {
     const s = r.s;
     out.clearRetainingCapacity();
     if (r.nets[net].tuned) |x| return out.appendSlice(r.gpa, x);
@@ -1408,6 +1681,7 @@ pub fn occupyOne(r: *Router, net: u16) !void {
     const s = r.s;
     const class = s.board.classOf(net);
     try r.strokesOf(net, &r.strokes);
+    if (r.nearby) |*x| try x.add(net, r.strokes.items);
     const spots = &r.nets[net].spots;
     for (s.kinds, 0..) |kind, k| {
         const first = spots.items.len;

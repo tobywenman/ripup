@@ -45,6 +45,8 @@ board: *const Board,
 config: *const Config,
 grid: f64,
 origin: Point,
+/// How far the grid was moved to suit the pads.
+shift: Point,
 w: u32,
 h: u32,
 /// Grid points per layer.
@@ -93,6 +95,11 @@ pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config
         if (trapped < best.trapped) best = .{ .shift = shift, .trapped = trapped };
     };
     return build(arena, board, config, only, best.shift, false);
+}
+
+/// With a shift that is known to suit the board.
+pub fn initShifted(arena: std.mem.Allocator, board: *const Board, config: *const Config, shift: Point) !Space {
+    return build(arena, board, config, null, shift, false);
 }
 
 pub fn deinit(s: *Space) void {
@@ -237,6 +244,7 @@ fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, o
         .config = config,
         .grid = g,
         .origin = origin,
+        .shift = shift,
         .w = w,
         .h = h,
         .area = w * h,
@@ -681,7 +689,7 @@ fn findTerminals(s: *Space, arena: std.mem.Allocator) !void {
         for (group, 0..) |*g, i| g.* = i;
         for (mine.items, 0..) |x, i| for (mine.items[0..i], 0..) |y, j| {
             if (group[i] == group[j] or x.layers.intersectWith(y.layers).count() == 0) continue;
-            if (!touch(x, y) and !touch(y, x)) continue;
+            if (!x.touches(y)) continue;
             const from = group[i];
             for (group) |*g| if (g.* == from) {
                 g.* = group[j];
@@ -727,12 +735,6 @@ pub fn mayNarrow(s: Space, net: u16, node: u32) bool {
 pub fn reachable(s: Space, net: u16, t: Terminal) bool {
     const own = s.own[s.trackKind(net, .narrow)];
     for (t.nodes) |n| if (s.routable[n / s.area] and (own[n] == 0 or own[n] == net)) return true;
-    return false;
-}
-fn touch(a: Board.Item, b: Board.Item) bool {
-    for (a.shapes) |x| for (b.shapes) |y| for (x.pts) |p| {
-        if (y.distance(p).d <= x.r + 1e-6) return true;
-    };
     return false;
 }
 fn addNodes(s: *Space, arena: std.mem.Allocator, nodes: *std.ArrayList(u32), item: Board.Item) !void {

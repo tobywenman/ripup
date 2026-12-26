@@ -8,6 +8,10 @@ pub const Space = @import("Space.zig");
 pub const Router = @import("Router.zig");
 pub const pair = @import("pair.zig");
 pub const Tuner = @import("Tuner.zig");
+pub const Nearby = @import("Nearby.zig");
+pub const Resume = @import("Resume.zig");
+pub const Mover = @import("Mover.zig");
+pub const Placer = @import("Placer.zig");
 pub const output = @import("output.zig");
 
 test {

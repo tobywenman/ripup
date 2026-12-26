@@ -6,10 +6,11 @@ const usage =
     \\usage:
     \\  ripup info  <board.kicad_pcb>
     \\  ripup strip <board.kicad_pcb> <out.kicad_pcb>
-    \\  ripup route <board.kicad_pcb> <out.kicad_pcb> [settings.zon]
+    \\  ripup route <board.kicad_pcb> <out.kicad_pcb> [settings.zon] [--resume <old_out.kicad_pcb>]
     \\
     \\strip removes tracks and vias, except locked ones.
     \\route keeps the tracks that are already there and adds the missing ones.
+    \\--resume starts from the tracks of an earlier result. The board may have changed since.
     \\The net classes are read from the .kicad_pro file next to the board.
     \\Refill the zones afterwards: kicad-cli pcb drc --refill-zones --save-board <out>
     \\
@@ -24,9 +25,18 @@ fn onSignal(_: std.posix.SIG) callconv(.c) void {
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
-    const args = try init.minimal.args.toSlice(arena);
+    var list: std.ArrayList([]const u8) = .empty;
+    for (try init.minimal.args.toSlice(arena)) |a| try list.append(arena, a);
+    const resume_path: ?[]const u8 = for (list.items, 0..) |a, i| {
+        if (!std.mem.eql(u8, a, "--resume")) continue;
+        if (i + 1 == list.items.len) return fail(usage, .{});
+        _ = list.orderedRemove(i);
+        break list.orderedRemove(i);
+    } else null;
+    const args = list.items;
     if (args.len < 3) return fail(usage, .{});
     const command = std.meta.stringToEnum(enum { info, strip, route }, args[1]) orelse return fail(usage, .{});
+    if (args.len > 5 or (resume_path != null and command != .route)) return fail(usage, .{});
     if (command != .info and args.len < 4) return fail(usage, .{});
     const path = args[2];
     const source = readFile(io, arena, path) catch |e| return fail("cannot read {s}: {t}\n", .{ path, e });
@@ -57,6 +67,12 @@ pub fn main(init: std.process.Init) !u8 {
     }
     config.check() catch return fail("a setting is out of range\n", .{});
 
+    var old: ?ar.Board = null;
+    if (resume_path) |p| {
+        const text = readFile(io, arena, p) catch |e| return fail("cannot read {s}: {t}\n", .{ p, e });
+        old = ar.Board.load(arena, text, rules) catch |e| return fail("cannot use {s}: {t}\n", .{ p, e });
+    }
+
     const began = Io.Clock.awake.now(io);
     var space = ar.Space.init(arena, &board, &config, null) catch |e| return fail("cannot set up the grid: {t}\n", .{e});
     var connections: usize = 0;
@@ -80,19 +96,17 @@ pub fn main(init: std.process.Init) !u8 {
     const cpus = std.Thread.getCpuCount() catch 1;
     const all_threads = if (config.threads == 0) cpus else config.threads;
 
-    if (config.fine_pass) if (try fineRoutes(arena, &space, all_threads, stopAt(io, began, config.time_limit_s / 4))) |text| {
-        // The fine routes are now part of the board, as if they had always been there.
-        space.deinit();
-        board = try ar.Board.load(arena, text, rules);
-        space = try ar.Space.init(arena, &board, &config, null);
-    };
-
-    const count = @min(config.attempts, all_threads);
-    var team: Team = .{ .space = &space, .io = io, .threads = all_threads / count, .stop = stopAt(io, began, config.time_limit_s) };
-    const threads = try arena.alloc(std.Thread, count);
-    for (threads) |*t| t.* = try std.Thread.spawn(.{}, Team.work, .{&team});
-    for (threads) |t| t.join();
-    const best = team.best orelse return fail("routing failed: {t}\n", .{team.err orelse error.Unknown});
+    const movable = config.movable.len > 0;
+    const run: Run = .{ .io = io, .arena = arena, .rules = rules, .config = &config, .threads = all_threads, .began = began };
+    // Moving parts gets a quarter of the time, and routing the result a twentieth.
+    var best = run.route(&board, &space, if (old) |*o| o else null, config.time_limit_s * @as(f64, if (movable) 0.7 else 1)) catch |e| return fail("routing failed: {t}\n", .{e});
+    var moves: []const ar.Placer.Moved = &.{};
+    if (movable and best.missing > 0) {
+        if (try run.moveParts(source, &board, &space, best)) |after| {
+            best = after.best;
+            moves = after.moves;
+        }
+    }
 
     var out: Io.Writer.Allocating = .init(arena);
     try ar.output.write(&out.writer, &space, best.links, best.wires, best.tuned);
@@ -100,6 +114,8 @@ pub fn main(init: std.process.Init) !u8 {
     std.debug.print("{d} connections missing, {d} vias, {d:.1} mm of track, {d} rounds, {d} ms\n", .{
         best.missing, best.vias, best.length_mm, best.rounds, began.untilNow(io, .awake).toMilliseconds(),
     });
+    if (old != null) std.debug.print("{d} of the kept nets had to move\n", .{best.moved});
+    for (moves) |m| std.debug.print("  moved {s} from {d}, {d} to {d}, {d}, rotation still {d}\n", .{ m.ref, round(m.from.x), round(m.from.y), round(m.to.x), round(m.to.y), m.angle });
     if (best.pairs > 0) std.debug.print("{d} of {d} differential pairs run side by side, for {d:.0}% of the length of all pairs\n", .{ best.coupled, best.pairs, best.coupled_share * 100 });
     if (best.lengths.compared > 0) std.debug.print("{d} of {d} nets and pairs to match have the right length\n", .{ best.lengths.matched, best.lengths.compared });
     for (best.lengths.unmeasured) |net| std.debug.print("  length not compared: {s}\n", .{board.nets[net].name});
@@ -110,6 +126,80 @@ pub fn main(init: std.process.Init) !u8 {
     };
     return if (best.missing == 0) 0 else 2;
 }
+
+fn round(v: f64) f64 {
+    return @round(v * 1e6) / 1e6;
+}
+
+/// What stays the same from one run to the next.
+const Run = struct {
+    io: Io,
+    arena: std.mem.Allocator,
+    rules: ar.Rules,
+    config: *const ar.Config,
+    threads: usize,
+    began: Io.Timestamp,
+
+    /// Routes a board. `board` and `space` change if some nets need a finer grid.
+    fn route(r: Run, board: *ar.Board, space: *ar.Space, old: ?*const ar.Board, seconds: f64) !ar.Router.Result {
+        const io = r.io;
+        const arena = r.arena;
+        const rules = r.rules;
+        const config = r.config;
+        const began = r.began;
+        var resumed: ?ar.Resume = null;
+        if (old) |o| {
+            resumed = try .find(arena, space, o);
+            const x = resumed.?;
+            std.debug.print("earlier result: {d} nets kept, {d} no longer fit, {d} don't reach all their pads, {d} without tracks\n", .{ x.count(.kept), x.count(.dropped), x.count(.unfinished), x.count(.new) });
+        }
+        if (config.fine_pass) if (try fineRoutes(arena, space, if (resumed) |*x| x else null, r.threads, stopAt(io, began, seconds / 4))) |text| {
+            // The fine routes are now part of the board, as if they had always been there.
+            space.deinit();
+            board.* = try ar.Board.load(arena, text, rules);
+            space.* = try ar.Space.init(arena, board, config, null);
+            if (old) |o| resumed = try .find(arena, space, o);
+        };
+
+        const count = @min(config.attempts, r.threads);
+        var team: Team = .{ .space = space, .resumed = if (resumed) |*x| x else null, .io = io, .threads = r.threads / count, .stop = stopAt(io, began, seconds) };
+        const threads = try arena.alloc(std.Thread, count);
+        for (threads) |*t| t.* = try std.Thread.spawn(.{}, Team.work, .{&team});
+        for (threads) |t| t.join();
+        return team.best orelse return team.err orelse error.Unknown;
+    }
+
+    /// Moves parts to close what is missing, and routes the result once more. Returns null,
+    /// with everything as it was, if that doesn't help.
+    fn moveParts(r: Run, source: []const u8, board: *ar.Board, space: *ar.Space, best: ar.Router.Result) !?struct { best: ar.Router.Result, moves: []const ar.Placer.Moved } {
+        const total = r.config.time_limit_s;
+        var out: Io.Writer.Allocating = .init(r.arena);
+        try ar.output.write(&out.writer, space, best.links, best.wires, best.tuned);
+        const found = try ar.Placer.run(std.heap.smp_allocator, r.arena, r.rules, r.config, space.shift, .{
+            .source = source,
+            .routed = out.written(),
+            .missing = best.missing,
+            .gaps = try ar.Placer.gapsOf(r.arena, space, best),
+        }, r.threads, stopAt(r.io, r.began, total * 0.95));
+        std.debug.print("moving parts: {d} tries, {d} parts moved, {d} connections missing instead of {d}\n", .{ found.tries, found.moves.len, found.state.missing, best.missing });
+        if (found.moves.len == 0) return null;
+        const old = try ar.Board.load(r.arena, found.state.routed, r.rules);
+        const new_space = try r.arena.create(ar.Space);
+        const kept_board = try r.arena.create(ar.Board);
+        kept_board.* = try ar.Board.load(r.arena, found.state.source, r.rules);
+        new_space.* = try ar.Space.initShifted(r.arena, kept_board, r.config, space.shift);
+        const after = try r.route(kept_board, new_space, &old, total);
+        if (after.missing >= best.missing) {
+            new_space.deinit();
+            return null;
+        }
+        space.deinit();
+        space.* = new_space.*;
+        board.* = kept_board.*;
+        space.board = board;
+        return .{ .best = after, .moves = found.moves };
+    }
+};
 
 /// Leaves the last fifth of the time for untangling what still clashes.
 fn stopAt(io: Io, began: Io.Timestamp, seconds: f64) ar.Router.Stop {
@@ -124,7 +214,7 @@ fn stopAt(io: Io, began: Io.Timestamp, seconds: f64) ar.Router.Stop {
 
 /// Routes the nets that need a finer grid. Returns the board with them added, or null if
 /// there are none.
-fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space, threads: usize, stop: ar.Router.Stop) !?[]const u8 {
+fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space, resumed: ?*const ar.Resume, threads: usize, stop: ar.Router.Stop) !?[]const u8 {
     const gpa = std.heap.smp_allocator;
     var temp: std.heap.ArenaAllocator = .init(gpa);
     defer temp.deinit();
@@ -141,17 +231,39 @@ fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space, threads: usize, 
     if (nets.len == 0) return null;
     _ = temp.reset(.free_all);
 
+    // Those that an earlier result has already stay as they are.
+    var board = space.board;
+    var left: std.ArrayList(u16) = .empty;
+    if (resumed) |r| {
+        const strokes = try arena.alloc(?[]const ar.Router.Stroke, board.nets.len);
+        const links = try arena.alloc([]const ar.Router.Link, board.nets.len);
+        const wires = try arena.alloc(?ar.pair.Wire, board.nets.len);
+        @memset(strokes, null);
+        @memset(links, &.{});
+        @memset(wires, null);
+        for (nets) |net| {
+            const mate = space.mate[net];
+            if (r.routes[net].state == .kept and (mate == 0 or r.routes[mate].state == .kept)) strokes[net] = r.routes[net].strokes else try left.append(arena, net);
+        }
+        var out: Io.Writer.Allocating = .init(arena);
+        try ar.output.write(&out.writer, space, links, wires, strokes);
+        if (left.items.len == 0) return out.written();
+        const with = try arena.create(ar.Board);
+        with.* = try ar.Board.load(arena, out.written(), board.rules);
+        board = with;
+    } else try left.appendSlice(arena, nets);
+
     var config = space.config.*;
     config.grid_mm /= 2;
     // The other nets of the groups are not there yet.
     config.match = &.{};
-    var fine = try ar.Space.init(temp.allocator(), space.board, &config, nets);
+    var fine = try ar.Space.init(temp.allocator(), board, &config, left.items);
     defer fine.deinit();
     const router: *ar.Router = try .init(gpa, temp.allocator(), &fine, 0, @min(threads, config.batch));
     defer router.deinit();
     router.stop = stop;
     const result = try router.run();
-    std.debug.print("{d} nets needed a {d} mm grid, {d} connections still missing\n", .{ nets.len, config.grid_mm, result.missing });
+    std.debug.print("{d} nets needed a {d} mm grid, {d} connections still missing\n", .{ left.items.len, config.grid_mm, result.missing });
     var out: Io.Writer.Allocating = .init(arena);
     try ar.output.write(&out.writer, &fine, result.links, result.wires, result.tuned);
     return out.written();
@@ -160,6 +272,7 @@ fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space, threads: usize, 
 /// Threads that share out the attempts and keep the best result.
 const Team = struct {
     space: *const ar.Space,
+    resumed: ?*const ar.Resume,
     io: Io,
     /// Threads per attempt.
     threads: usize,
@@ -189,6 +302,7 @@ const Team = struct {
         const router: *ar.Router = try .init(gpa, arena.allocator(), t.space, seed, @min(t.threads, t.space.config.batch));
         defer router.deinit();
         router.stop = t.stop;
+        router.resumed = t.resumed;
         router.show_progress = t.space.config.progress and seed == 0;
         const result = try router.run();
         t.mutex.lockUncancelable(t.io);

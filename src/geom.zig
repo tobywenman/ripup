@@ -58,6 +58,15 @@ pub const Shape = struct {
         return s.distance(p).d <= 1e-9;
     }
 
+    /// Distance from the shape's edge to a straight line, or 0 if they touch.
+    pub fn gap(s: Shape, line: [2]Point) f64 {
+        var best = @min(s.distance(line[0]).d, s.distance(line[1]).d);
+        if (s.pts.len == 1) return @max(0, (Shape{ .pts = &line }).distance(s.pts[0]).d - s.r);
+        const sides = if (s.pts.len == 2) 1 else s.pts.len;
+        for (0..sides) |i| best = @min(best, between(line, .{ s.pts[i], s.pts[(i + 1) % s.pts.len] }) - s.r);
+        return @max(0, best);
+    }
+
     /// Distance from the shape's edge to `p`, or 0 inside.
     pub fn distance(s: Shape, p: Point) Distance {
         if (s.pts.len > 2 and insidePolygon(s.pts, p)) return .{ .d = 0, .round = false };
@@ -112,4 +121,18 @@ pub fn arcPoints(arena: std.mem.Allocator, a: Point, m: Point, b: Point) ![]cons
         p.* = .{ .x = c.x + r * @cos(t), .y = c.y + r * @sin(t) };
     }
     return out;
+}
+
+/// Distance between two straight lines, 0 if they cross.
+pub fn between(a: [2]Point, b: [2]Point) f64 {
+    const cross = struct {
+        fn f(p: Point, q: Point, x: Point) f64 {
+            return (q.x - p.x) * (x.y - p.y) - (q.y - p.y) * (x.x - p.x);
+        }
+    }.f;
+    if (cross(a[0], a[1], b[0]) * cross(a[0], a[1], b[1]) < 0 and cross(b[0], b[1], a[0]) * cross(b[0], b[1], a[1]) < 0) return 0;
+    var best = std.math.inf(f64);
+    for (a) |p| best = @min(best, (Shape{ .pts = &b }).distance(p).d);
+    for (b) |p| best = @min(best, (Shape{ .pts = &a }).distance(p).d);
+    return best;
 }

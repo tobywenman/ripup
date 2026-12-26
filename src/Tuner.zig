@@ -29,6 +29,7 @@ const Path = struct {
     rest: std.ArrayList(Stroke) = .empty,
     length: f64 = 0,
     changed: bool = false,
+    lengthened: bool = false,
 };
 
 r: *Router,
@@ -57,7 +58,8 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
             } else continue;
             const net: u16 = @intCast(i);
             // With parts given, measure between those, unless an earlier group has done this net.
-            if (!t.paths.contains(net) or (m.from.len > 0 and r.nets[net].tuned == null)) {
+            const done = if (t.paths.get(net)) |p| m.from.len == 0 or p.lengthened else false;
+            if (!done) {
                 _ = t.paths.remove(net);
                 if (n.active) if (t.endsOf(net, m.from, m.to)) |ends| try t.trace(net, ends[0], ends[1]);
                 if (!t.paths.contains(net)) {
@@ -112,135 +114,171 @@ fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64) !void {
     if (worst.short_by <= within + 1e-6) t.report.matched += 1 else try t.misses.append(t.a, worst);
 }
 
-const Edge = struct { a: u32, b: u32, size: Space.Size, wire: bool = false };
+/// A place where tracks end, or a terminal.
+const Place = struct { at: Point, layer: usize };
+const Edge = struct {
+    a: usize,
+    b: usize,
+    length: f64,
+    /// Which track or via. None inside a terminal.
+    piece: ?usize,
+};
 
 /// Finds the way between two of the net's terminals. Nets with a gap on the way are left out.
 fn trace(t: *Tuner, net: u16, from: usize, to: usize) !void {
     const r = t.r;
     const s = r.s;
     const a = t.a;
-    const n = r.nets[net];
-    if (n.pour != null) return;
-    var edges: std.ArrayList(Edge) = .empty;
-    for (n.links.items) |link| for (link.nodes[0 .. link.nodes.len - 1], link.nodes[1..], link.size[1..]) |x, y, size|
-        try edges.append(a, .{ .a = x, .b = y, .size = size });
-    if (n.wire) |w| try edges.append(a, .{ .a = w.ends[0], .b = w.ends[1], .size = .full, .wire = true });
-
-    // Number the places. All of a terminal is one place.
-    var ids: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    const terms = s.terminals[net];
-    for (terms, 0..) |term, i| for (term.nodes) |node| try ids.put(a, node, @intCast(i));
-    var places: u32 = @intCast(terms.len);
-    const ends = try a.alloc([2]u32, edges.items.len);
-    for (edges.items, ends) |e, *end| for ([_]u32{ e.a, e.b }, end) |node, *id| {
-        const slot = try ids.getOrPut(a, node);
-        if (!slot.found_existing) {
-            slot.value_ptr.* = places;
-            places += 1;
+    if (r.nets[net].pour != null) return;
+    const near = 1e-5;
+    try r.strokesOf(net, &r.strokes);
+    const all = r.strokes.items;
+    // Cut the tracks where others end on them.
+    var pieces: std.ArrayList(Stroke) = .empty;
+    for (all) |x| {
+        if (x.layer == null) {
+            try pieces.append(a, x);
+            continue;
         }
-        id.* = slot.value_ptr.*;
+        const way = x.pts[1].sub(x.pts[0]);
+        const len = way.len();
+        if (len < 1e-6) continue;
+        var cuts: std.ArrayList(f64) = .empty;
+        try cuts.append(a, len);
+        for (all) |y| if (y.layer == null or y.layer.? == x.layer.?) for (y.pts) |p| {
+            const d = p.sub(x.pts[0]);
+            const along = (d.x * way.x + d.y * way.y) / len;
+            const off = @abs(d.x * way.y - d.y * way.x) / len;
+            if (off < near and along > near and along < len - near) try cuts.append(a, along);
+        };
+        std.mem.sort(f64, cuts.items, {}, std.sort.asc(f64));
+        var last: f64 = 0;
+        for (cuts.items) |c| if (c > last + near) {
+            var piece = x;
+            if (last > 0) piece.pts[0] = .{ .x = x.pts[0].x + way.x * last / len, .y = x.pts[0].y + way.y * last / len };
+            if (c < len) piece.pts[1] = .{ .x = x.pts[0].x + way.x * c / len, .y = x.pts[0].y + way.y * c / len };
+            try pieces.append(a, piece);
+            last = c;
+        };
+    }
+
+    // Terminals come first in the numbering, then the places.
+    const terms = s.terminals[net];
+    var places: std.ArrayList(Place) = .empty;
+    var edges: std.ArrayList(Edge) = .empty;
+    for (pieces.items, 0..) |x, i| if (x.layer) |layer| {
+        var ends: [2]usize = undefined;
+        for (x.pts, &ends) |p, *end| end.* = terms.len + (for (places.items, 0..) |q, k| {
+            if (q.layer == layer and q.at.sub(p).len() < near) break k;
+        } else new: {
+            try places.append(a, .{ .at = p, .layer = layer });
+            break :new places.items.len - 1;
+        });
+        try edges.append(a, .{ .a = ends[0], .b = ends[1], .length = x.pts[1].sub(x.pts[0]).len(), .piece = i });
     };
+    // A via can also stand on a pad with no track on that layer.
+    for (pieces.items, 0..) |x, i| if (x.layer == null) {
+        var last: ?usize = null;
+        for (0..s.board.layers.len) |layer| {
+            const k = for (places.items, 0..) |q, k| {
+                if (q.layer == layer and q.at.sub(x.pts[0]).len() < near) break k;
+            } else new: {
+                if (t.terminalAt(net, x.pts[0], layer) == null) continue;
+                try places.append(a, .{ .at = x.pts[0], .layer = layer });
+                break :new places.items.len - 1;
+            };
+            const depths = s.board.depths;
+            if (last) |l| try edges.append(a, .{ .a = terms.len + l, .b = terms.len + k, .length = @abs(depths[layer] - depths[places.items[l].layer]), .piece = i });
+            last = k;
+        }
+    };
+    for (places.items, terms.len..) |q, k| if (t.terminalAt(net, q.at, q.layer)) |term|
+        try edges.append(a, .{ .a = term, .b = k, .length = try t.leadIn(terms[term], q.at, q.layer), .piece = null });
+
     // Shortest way. There are few branches, so simply repeat until nothing changes.
     const far = std.math.inf(f64);
-    const dist = try a.alloc(f64, places);
-    const via_edge = try a.alloc(usize, places);
+    const dist = try a.alloc(f64, terms.len + places.items.len);
+    const back = try a.alloc(usize, dist.len);
+    const branches = try a.alloc(u32, dist.len);
     @memset(dist, far);
+    @memset(branches, 0);
     dist[from] = 0;
-    const lens = try a.alloc(f64, edges.items.len);
-    for (edges.items, lens) |e, *len| len.* = t.lengthOf(net, e) + try t.leadIn(net, e.a) + try t.leadIn(net, e.b);
     var again = true;
     while (again) {
         again = false;
-        for (ends, lens, 0..) |end, len, i| {
-            for ([_][2]u32{ end, .{ end[1], end[0] } }) |step| if (dist[step[0]] + len < dist[step[1]] - 1e-9) {
-                dist[step[1]] = dist[step[0]] + len;
-                via_edge[step[1]] = i;
-                again = true;
-            };
-        }
+        for (edges.items, 0..) |e, i| for ([_][2]usize{ .{ e.a, e.b }, .{ e.b, e.a } }) |step| if (dist[step[0]] + e.length < dist[step[1]] - 1e-9) {
+            dist[step[1]] = dist[step[0]] + e.length;
+            back[step[1]] = i;
+            again = true;
+        };
     }
     if (dist[to] == far) return;
 
     var p: Path = .{ .length = dist[to] };
-    const on_way = try a.alloc(bool, edges.items.len);
-    @memset(on_way, false);
-    const branches = try a.alloc(u32, places);
-    @memset(branches, 0);
-    for (ends) |end| for (end) |id| {
-        branches[id] += 1;
-    };
-    var at: u32 = @intCast(to);
-    var open = false; // may the next step join the last stroke?
+    const used = try a.alloc(bool, pieces.items.len);
+    @memset(used, false);
+    for (edges.items) |e| {
+        branches[e.a] += 1;
+        branches[e.b] += 1;
+    }
+    var at = to;
+    var open = false; // may the next track join the last?
     while (at != from) {
-        const i = via_edge[at];
-        on_way[i] = true;
-        const e = edges.items[i];
-        const forward = ends[i][0] == at;
-        const next = if (forward) ends[i][1] else ends[i][0];
-        if (e.wire) {
-            const first = p.way.items.len;
-            try t.wireStrokes(net, &p.way);
-            if (!forward) {
-                std.mem.reverse(Stroke, p.way.items[first..]);
-                for (p.way.items[first..]) |*x| std.mem.swap(Point, &x.pts[0], &x.pts[1]);
-            }
-            open = false;
-        } else {
-            const stroke = t.strokeOf(net, if (forward) e.a else e.b, if (forward) e.b else e.a, e.size);
+        const e = edges.items[back[at]];
+        const next = if (e.a == at) e.b else e.a;
+        if (e.piece) |i| {
+            var x = pieces.items[i];
             const items = p.way.items;
-            if (open and items.len > 0 and joins(items[items.len - 1], stroke)) items[items.len - 1].pts[1] = stroke.pts[1] else try p.way.append(a, stroke);
-            open = branches[next] <= 2 and next >= terms.len;
-        }
+            if (x.layer == null) {
+                // One via can take several steps.
+                if (!used[i]) try p.way.append(a, x);
+                open = false;
+            } else {
+                if (e.a != at) std.mem.swap(Point, &x.pts[0], &x.pts[1]);
+                if (open and joins(items[items.len - 1], x)) items[items.len - 1].pts[1] = x.pts[1] else try p.way.append(a, x);
+                open = branches[next] <= 2;
+            }
+            used[i] = true;
+        } else open = false;
         at = next;
     }
-    for (edges.items, on_way) |e, yes| if (!yes) {
-        if (e.wire) try t.wireStrokes(net, &p.rest) else try p.rest.append(a, t.strokeOf(net, e.a, e.b, e.size));
-    };
+    for (pieces.items, used) |x, yes| if (!yes) try p.rest.append(a, x);
+    if (terms.len == 2 and p.rest.items.len > 0) {
+        // With only two ends to join, the rest leads nowhere.
+        p.rest.clearRetainingCapacity();
+        p.changed = true;
+    }
     if (terms.len == 2) p.length -= unfold(&p) + try t.skipDetours(&p);
     try t.paths.put(a, net, p);
 }
+/// Do they go on in the same direction?
 fn joins(x: Stroke, y: Stroke) bool {
-    if (x.layer == null or y.layer == null or x.layer.? != y.layer.? or x.half != y.half) return false;
+    if (x.layer == null or y.layer == null or x.layer.? != y.layer.? or @abs(x.half - y.half) > 1e-6) return false;
     const u = x.pts[1].sub(x.pts[0]);
     const v = y.pts[1].sub(y.pts[0]);
-    return @abs(u.x * v.y - u.y * v.x) < 1e-9 and u.x * v.x + u.y * v.y > 0;
+    return @abs(u.x * v.y - u.y * v.x) < 1e-5 * @min(u.len(), v.len()) and u.x * v.x + u.y * v.y > 0;
 }
-fn strokeOf(t: *Tuner, net: u16, x: u32, y: u32, size: Space.Size) Stroke {
+/// The terminal that a track ending here is joined to.
+fn terminalAt(t: *Tuner, net: u16, p: Point, layer: usize) ?usize {
     const s = t.r.s;
-    const p = s.point(x);
-    if (x % s.area == y % s.area) {
-        const v = s.viaKind(net, size);
-        return .{ .pts = .{ p, p }, .half = v.r, .drill_r = v.drill_r, .layer = null };
-    }
-    return .{ .pts = .{ p, s.point(y) }, .half = s.width(net, size) / 2, .layer = x / s.area };
-}
-fn wireStrokes(t: *Tuner, net: u16, out: *std.ArrayList(Stroke)) !void {
-    const w = t.r.nets[net].wire.?;
-    for (w.pts[0 .. w.pts.len - 1], w.pts[1..]) |p, q|
-        if (p.sub(q).len() > 1e-6) try out.append(t.a, .{ .pts = .{ p, q }, .half = w.width / 2, .layer = w.layer });
-}
-fn lengthOf(t: *Tuner, net: u16, e: Edge) f64 {
-    const s = t.r.s;
-    if (e.wire) {
-        const w = t.r.nets[net].wire.?;
-        var sum: f64 = 0;
-        for (w.pts[0 .. w.pts.len - 1], w.pts[1..]) |p, q| sum += p.sub(q).len();
-        return sum;
-    }
-    const z = s.board.depths;
-    return s.point(e.a).sub(s.point(e.b)).len() + @abs(z[e.a / s.area] - z[e.b / s.area]);
+    for (s.terminals[net], 0..) |term, i| for (term.items) |item| if (touches(item, p, layer)) return i;
+    // Pads that no grid point lies in are reached from the nearest one.
+    const x = @round((p.x - s.origin.x) / s.grid);
+    const y = @round((p.y - s.origin.y) / s.grid);
+    if (x < 0 or y < 0 or x >= @as(f64, @floatFromInt(s.w)) or y >= @as(f64, @floatFromInt(s.h))) return null;
+    const node: u32 = @intCast(layer * s.area + @as(u32, @intFromFloat(y)) * s.w + @as(u32, @intFromFloat(x)));
+    if (s.point(node).sub(p).len() > 1e-5) return null;
+    for (s.terminals[net], 0..) |term, i| if (std.mem.indexOfScalar(u32, term.nodes, node) != null) return i;
+    return null;
 }
 /// From where a track reaches a terminal to the middle of its pad. The terminal may be more
 /// than a pad, such as a pad with a short track to a via, so follow that copper.
-fn leadIn(t: *Tuner, net: u16, node: u32) !f64 {
+fn leadIn(t: *Tuner, term: Space.Terminal, at: Point, layer: usize) !f64 {
     const s = t.r.s;
-    const term = for (s.terminals[net]) |term| {
-        if (std.mem.indexOfScalar(u32, term.nodes, node) != null) break term;
-    } else return 0;
     const Spot = struct { at: Point, layer: usize, dist: f64 = std.math.inf(f64), pad: bool = false };
     var spots: std.ArrayList(Spot) = .empty;
     defer spots.deinit(t.a);
-    try spots.append(t.a, .{ .at = s.point(node), .layer = node / s.area, .dist = 0 });
+    try spots.append(t.a, .{ .at = at, .layer = layer, .dist = 0 });
     for (term.items) |item| for (0..s.board.layers.len) |l| if (item.layers.isSet(l)) {
         if (item.kind != .track) {
             try spots.append(t.a, .{ .at = if (item.kind == .pad) item.pos else item.shapes[0].pts[0], .layer = l, .pad = item.kind == .pad });
@@ -271,7 +309,7 @@ fn leadIn(t: *Tuner, net: u16, node: u32) !f64 {
 }
 fn touches(item: @import("Board.zig").Item, p: Point, layer: usize) bool {
     if (!item.layers.isSet(layer)) return false;
-    for (item.shapes) |shape| if (shape.distance(p).d < 1e-6) return true;
+    for (item.shapes) |shape| if (shape.distance(p).d < 1e-5) return true;
     return false;
 }
 
@@ -286,8 +324,8 @@ fn unfold(p: *Path) f64 {
         const x = p.way.items[i];
         const len = x.pts[1].sub(x.pts[0]).len();
         const before = if (i > 0) &p.way.items[i - 1] else null;
-        if (x.layer == null or len > tiny or before == null or before.?.layer != x.layer or before.?.half != x.half or
-            before.?.pts[1].sub(x.pts[0]).len() > 1e-6)
+        if (x.layer == null or len > tiny or before == null or before.?.layer != x.layer or @abs(before.?.half - x.half) > 1e-6 or
+            before.?.pts[1].sub(x.pts[0]).len() > 1e-5)
         {
             i += 1;
             continue;
@@ -304,8 +342,8 @@ fn unfold(p: *Path) f64 {
         const y = p.way.items[i + 1];
         const u = x.pts[1].sub(x.pts[0]);
         const v = y.pts[1].sub(y.pts[0]);
-        const back = x.layer != null and y.layer != null and x.layer.? == y.layer.? and x.half == y.half and
-            x.pts[1].sub(y.pts[0]).len() < 1e-6 and @abs(u.x * v.y - u.y * v.x) < tiny * @max(u.len(), v.len()) and u.x * v.x + u.y * v.y < 0;
+        const back = x.layer != null and y.layer != null and x.layer.? == y.layer.? and @abs(x.half - y.half) < 1e-6 and
+            x.pts[1].sub(y.pts[0]).len() < 1e-5 and @abs(u.x * v.y - u.y * v.x) < tiny * @max(u.len(), v.len()) and u.x * v.x + u.y * v.y < 0;
         const branch = for (p.rest.items) |o| {
             if ((Shape{ .pts = &o.pts }).distance(x.pts[1]).d < 1e-6) break true;
         } else false;
@@ -416,6 +454,7 @@ fn lengthen(t: *Tuner, net: u16, p: *Path, need: f64) !void {
         }
     }
     p.length += need - left;
+    p.lengthened = true;
     var tuned: std.ArrayList(Stroke) = .empty;
     try tuned.appendSlice(t.a, p.way.items);
     try tuned.appendSlice(t.a, p.rest.items);
@@ -486,7 +525,7 @@ fn hasRoom(t: *Tuner, net: u16, p: *Path, own: usize, x: Point, y: Point, like: 
     const s = r.s;
     const kind = for ([_]Space.Size{ .full, .mid, .narrow }) |size| {
         const k = s.trackKind(net, size);
-        if (@abs(s.kinds[k].r - like.half) < 1e-9) break k;
+        if (@abs(s.kinds[k].r - like.half) < 1e-6) break k;
     } else return false;
     const layer = like.layer.?;
     const len = y.sub(x).len();
@@ -506,10 +545,10 @@ fn hasRoom(t: *Tuner, net: u16, p: *Path, own: usize, x: Point, y: Point, like: 
     }
     const line = [2]Point{ x, y };
     const clear = like.half + s.board.classOf(net).clearance - 1e-6;
-    for (r.workers[0].strokes.items) |*o| if (s.mate[net] != 0 and (o.layer == null or o.layer.? == layer) and between(line, o.pts) < o.half + clear) return false;
+    for (r.workers[0].strokes.items) |*o| if (s.mate[net] != 0 and (o.layer == null or o.layer.? == layer) and geom.between(line, o.pts) < o.half + clear) return false;
     for ([_][]const Stroke{ p.way.items, p.rest.items }, 0..) |list, k| for (list, 0..) |*o, i| {
         if (k == 0 and i == own) continue;
-        if ((o.layer == null or o.layer.? == layer) and between(line, o.pts) < o.half + clear) return false;
+        if ((o.layer == null or o.layer.? == layer) and geom.between(line, o.pts) < o.half + clear) return false;
     };
     for (s.terminals[net]) |term| for (term.items) |item| {
         if (!item.layers.isSet(layer)) continue;
@@ -519,14 +558,4 @@ fn hasRoom(t: *Tuner, net: u16, p: *Path, own: usize, x: Point, y: Point, like: 
         };
     };
     return true;
-}
-/// Distance between two straight lines, 0 if they cross.
-fn between(a: [2]Point, b: [2]Point) f64 {
-    const cross = struct {
-        fn f(p: Point, q: Point, x: Point) f64 {
-            return (q.x - p.x) * (x.y - p.y) - (q.y - p.y) * (x.x - p.x);
-        }
-    }.f;
-    if (cross(a[0], a[1], b[0]) * cross(a[0], a[1], b[1]) < 0 and cross(b[0], b[1], a[0]) * cross(b[0], b[1], a[1]) < 0) return 0;
-    return @import("pair.zig").gap(a, b);
 }

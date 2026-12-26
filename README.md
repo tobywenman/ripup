@@ -61,6 +61,9 @@ Exit codes: 0 all connected, 1 error, 2 some connections missing.
 | `src/Rules.zig` | Net classes and board rules from the `.kicad_pro` |
 | `src/Space.zig` | Grid: which net may put copper where, exact clearances, pours with thermal spokes |
 | `src/Router.zig` | A* search and negotiated congestion (PathFinder), then clean-up passes |
+| `src/Mover.zig`, `src/Placer.zig` | Moves small parts to make room |
+| `src/Resume.zig` | Checks which tracks of an earlier result still fit |
+| `src/Nearby.zig` | Exact distances between tracks that are not on the grid |
 | `src/Tuner.zig` | Makes tracks longer to match lengths |
 | `src/pair.zig` | Splits the path of a differential pair into two tracks |
 | `src/output.zig` | Writes the result |
@@ -76,6 +79,41 @@ vias, and fine-pitch chips need a grid line through their pads.
 
 With `batch` set, nets are routed side by side on several threads. They don't see each other's new paths until all are
 done, so the result is the same for any number of threads.
+
+### Changing the board without starting over
+
+```sh
+ripup route changed.kicad_pcb out.kicad_pcb settings.zon --resume old_out.kicad_pcb
+```
+
+This starts from the tracks of an earlier result. Parts may have moved, pads may have other nets, and rules or keep-outs may
+have changed. Nets are matched by name. Tracks that no longer fit or lead nowhere are dropped, and those nets are finished
+first in the room that is left. For what is still missing, Ripup reroutes just the nets in the way, and undoes that if it
+doesn't leave fewer connections open. It never ends with more missing than it started with, so it can also carry on with a run
+that ran out of time.
+
+- Tracks in `changed.kicad_pcb` itself never move. If you edited a routed board, take them out first:
+  `ripup strip edited.kicad_pcb changed.kicad_pcb`, then resume from `edited.kicad_pcb`. Locked tracks stay.
+- Links between the islands of a copper pour are made anew.
+- `repair_passes` is how often it goes over the missing connections without success before it gives up.
+
+### Moving parts
+
+```zig
+.movable = .{
+    .{ .parts = .{ "C12", "C13" }, .within_mm = 0.5, .near = "U1.A5", .near_mm = 2 },
+    .{ .parts = .{ "R*", "C*" }, .within_mm = 1 },
+},
+```
+
+If connections are still missing at the end, Ripup tries small moves of these parts and keeps those that close a connection.
+
+- Nothing moves unless it is listed, and parts locked in KiCad never do. The first entry that matches a part counts.
+- A part takes along the tracks and vias that only it uses. Parts whose fixed tracks lead to something else stay.
+- `near` keeps a part close to a pin. Parts are never turned or put on the other side.
+- The output lists the old and new positions, for boards that are made by a script.
+- With a time limit, 70% of it goes to routing and up to 25% to moving parts. Big boards get few tries, as each needs a new grid.
+- Only one part moves per try, and each part on its own: groups that must keep their pattern should not be listed.
 
 ### Controlled impedance
 

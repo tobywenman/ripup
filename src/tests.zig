@@ -433,3 +433,232 @@ test "a class that may not be narrowed keeps its width away from its pads" {
         };
     }
 }
+
+/// Three nets from one part to another, with the second part's pads and nets as given.
+fn threeNets(a: std.mem.Allocator, pads: [3][]const u8, nets: [3][]const u8, extra: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 60 30) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
+        \\    (pad "1" smd rect (at 0 0) (size 0.6 0.3) (layers "F.Cu") (net "A"))
+        \\    (pad "2" smd rect (at 0 3) (size 0.6 0.3) (layers "F.Cu") (net "B"))
+        \\    (pad "3" smd rect (at 0 6) (size 0.6 0.3) (layers "F.Cu") (net "C")))
+        \\  (footprint "b" (layer "F.Cu") (at 40 10) (property "Reference" "U2")
+        \\    (pad "1" smd rect (at {s}) (size 0.6 0.3) (layers "F.Cu") (net "{s}"))
+        \\    (pad "2" smd rect (at {s}) (size 0.6 0.3) (layers "F.Cu") (net "{s}"))
+        \\    (pad "3" smd rect (at {s}) (size 0.6 0.3) (layers "F.Cu") (net "{s}")))
+        \\  {s})
+    , .{ pads[0], nets[0], pads[1], nets[1], pads[2], nets[2], extra });
+}
+fn resumeFrom(a: std.mem.Allocator, b: *const ar.Board, before: ?*const ar.Board, config: *const ar.Config) !struct { done: ar.Board, result: ar.Router.Result, from: ?ar.Resume } {
+    var s = try ar.Space.init(a, b, config, null);
+    defer s.deinit();
+    const from: ?ar.Resume = if (before) |x| try .find(a, &s, x) else null;
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 2);
+    defer r.deinit();
+    if (from) |*x| r.resumed = x;
+    const result = try r.run();
+    var out: std.Io.Writer.Allocating = .init(a);
+    try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+    return .{ .done = try loadBoard(a, out.written()), .result = result, .from = from };
+}
+/// Does the net have the same tracks and vias on both boards?
+fn sameTracks(x: ar.Board, y: ar.Board, net: []const u8) bool {
+    var counts: [2]usize = .{ 0, 0 };
+    for ([_]ar.Board{ x, y }, &counts) |b, *n| for (b.items) |i| {
+        n.* += @intFromBool(i.kind != .pad and std.mem.eql(u8, b.nets[i.net].name, net));
+    };
+    if (counts[0] != counts[1]) return false;
+    for (x.items) |i| if (i.kind != .pad and std.mem.eql(u8, x.nets[i.net].name, net)) {
+        for (y.items) |j| {
+            if (j.kind == i.kind and j.layers.eql(i.layers) and std.mem.eql(u8, y.nets[j.net].name, net) and
+                std.meta.eql(j.shapes[0].pts[0], i.shapes[0].pts[0]) and
+                std.meta.eql(j.shapes[0].pts[j.shapes[0].pts.len - 1], i.shapes[0].pts[i.shapes[0].pts.len - 1])) break;
+        } else return false;
+    };
+    return true;
+}
+
+test "resuming only changes what the board's changes ask for" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const places: [3][]const u8 = .{ "0 0", "0 3", "0 6" };
+    const names: [3][]const u8 = .{ "A", "B", "C" };
+    const config: ar.Config = .{};
+    const b = try loadBoard(a, try threeNets(a, places, names, ""));
+    const first = (try resumeFrom(a, &b, null, &config)).done;
+
+    // Nothing changed, but the grid is another. Old tracks need not be on it.
+    for ([_]f64{ 0.1, 0.13 }) |grid| {
+        const other: ar.Config = .{ .grid_mm = grid };
+        const again = try resumeFrom(a, &b, &first, &other);
+        try testing.expectEqual(3, again.from.?.count(.kept));
+        try testing.expectEqual(0, again.result.moved);
+        for (names) |n| try testing.expect(sameTracks(first, again.done, n));
+    }
+    // A pad moved, two pads swapped their nets, and something in the way of a track.
+    const Case = struct { places: [3][]const u8, names: [3][]const u8, extra: []const u8, same: [3]bool };
+    for ([_]Case{
+        .{ .places = .{ "4 -3", "0 3", "0 6" }, .names = names, .extra = "", .same = .{ false, true, true } },
+        .{ .places = places, .names = .{ "B", "A", "C" }, .extra = "", .same = .{ false, false, true } },
+        .{
+            .places = places,
+            .names = names,
+            .extra = "(zone (layers \"F.Cu\") (keepout (tracks not_allowed) (vias allowed) (copperpour allowed)) (polygon (pts (xy 20 12) (xy 22 12) (xy 22 14) (xy 20 14))))",
+            .same = .{ true, false, true },
+        },
+    }) |c| {
+        const changed = try loadBoard(a, try threeNets(a, c.places, c.names, c.extra));
+        const next = try resumeFrom(a, &changed, &first, &config);
+        try testing.expectEqual(0, next.result.missing);
+        try testing.expect(next.from.?.count(.kept) < 3);
+        for (names, c.same) |n, same| try testing.expectEqual(same, sameTracks(first, next.done, n));
+        try expectClearances(next.done);
+    }
+}
+
+test "resuming never ends with more missing than it started with" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = try loadBoard(a, try stripped(a, try read(a, board_path)));
+    const quick: ar.Config = .{ .max_rounds = 1, .cleanup_passes = 0, .grid_mm = 0.2 };
+    const first = try resumeFrom(a, &b, null, &quick);
+    try testing.expect(first.result.missing > 0);
+    const again = try resumeFrom(a, &b, &first.done, &quick);
+    try testing.expect(again.result.missing <= first.result.missing);
+    try expectClearances(again.done);
+}
+
+/// A wall with one gap, and a resistor in it that is in net A's way. The resistor has a short
+/// track to a via of its own.
+fn pluggedBoard(a: std.mem.Allocator, how: []const u8, extra: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 5 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (footprint "b" (layer "F.Cu") (at 25 10) (property "Reference" "J2") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (footprint "r" (layer "F.Cu") {s} (at 15 10 90) (property "Reference" "R1")
+        \\    (fp_rect (start -0.9 -0.5) (end 0.9 0.5) (layer "F.CrtYd"))
+        \\    (pad "1" smd rect (at -0.5 0 90) (size 0.5 0.6) (layers "F.Cu") (net "X")) (pad "2" smd rect (at 0.5 0 90) (size 0.5 0.6) (layers "F.Cu") (net "Y")))
+        \\  (segment (start 15 10.5) (end 15.8 10.5) (width 0.2) (layer "F.Cu") (net "X"))
+        \\  (via (at 15.8 10.5) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (net "X"))
+        \\  (zone (layers "F.Cu" "B.Cu") (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed)) (polygon (pts (xy 14 0) (xy 16 0) (xy 16 9) (xy 14 9))))
+        \\  (zone (layers "F.Cu" "B.Cu") (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed)) (polygon (pts (xy 14 11) (xy 16 11) (xy 16 20) (xy 14 20))))
+        \\  {s})
+    , .{ how, extra });
+}
+const one_side: []const ar.Config.Layer = &.{.{ .name = "B.Cu", .route = false }};
+
+fn place(a: std.mem.Allocator, source: []const u8, config: *const ar.Config) !struct { start: usize, out: ar.Placer.Outcome } {
+    const b = try loadBoard(a, source);
+    var s = try ar.Space.init(a, &b, config, null);
+    defer s.deinit();
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+    defer r.deinit();
+    const result = try r.run();
+    var out: std.Io.Writer.Allocating = .init(a);
+    try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+    return .{ .start = result.missing, .out = try ar.Placer.run(testing.allocator, a, b.rules, config, s.shift, .{
+        .source = source,
+        .routed = out.written(),
+        .missing = result.missing,
+        .gaps = try ar.Placer.gapsOf(a, &s, result),
+    }, 4, null) };
+}
+
+test "a part in the way moves, with its own track and via" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config: ar.Config = .{ .layers = one_side, .movable = &.{.{ .parts = &.{"R*"}, .within_mm = 3 }} };
+    const source = try pluggedBoard(a, "", "");
+    const done = try place(a, source, &config);
+    try testing.expectEqual(1, done.start);
+    try testing.expectEqual(0, done.out.state.missing);
+    try testing.expectEqual(1, done.out.moves.len);
+    try testing.expectEqualStrings("R1", done.out.moves[0].ref);
+    const by = done.out.moves[0].to.sub(done.out.moves[0].from);
+    try testing.expect(by.len() > 0.1 and by.len() < 3.02);
+    const before = try loadBoard(a, source);
+    const after = try loadBoard(a, done.out.state.routed);
+    try expectClearances(after);
+    // Everything on the board that belongs to R1 moved by the same, and nothing else did.
+    for (before.items, after.items[0..before.items.len]) |x, y| {
+        const own = !std.mem.eql(u8, before.nets[x.net].name, "A");
+        const p = x.shapes[0].pts[0].add(if (own) by else .{ .x = 0, .y = 0 });
+        try testing.expect(p.sub(y.shapes[0].pts[0]).len() < 1e-5);
+    }
+}
+
+test "parts stay put if they are locked, not listed, joined to others, or needn't move" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: []const ar.Config.Movable = &.{.{ .parts = &.{"R*"}, .within_mm = 3 }};
+    const c: []const ar.Config.Movable = &.{.{ .parts = &.{"C*"}, .within_mm = 3 }};
+    const both: []const ar.Config.Layer = &.{};
+    const Case = struct { how: []const u8 = "", extra: []const u8 = "", movable: []const ar.Config.Movable, layers: []const ar.Config.Layer = one_side, start: usize = 1 };
+    for ([_]Case{
+        .{ .movable = &.{} },
+        .{ .movable = c },
+        .{ .movable = r, .how = "(locked yes)" },
+        // The track from its via leads to another part.
+        .{ .movable = r, .extra = "(segment (start 15.8 10.5) (end 20 14) (width 0.2) (layer \"B.Cu\") (net \"X\")) (footprint \"c\" (layer \"B.Cu\") (at 20 14) (property \"Reference\" \"C1\") (pad \"1\" smd rect (at 0 0) (size 0.6 0.6) (layers \"B.Cu\") (net \"X\")))" },
+        // There is a way on the other side.
+        .{ .movable = r, .layers = both, .start = 0 },
+    }) |case| {
+        const config: ar.Config = .{ .layers = case.layers, .movable = case.movable };
+        const source = try pluggedBoard(a, case.how, case.extra);
+        const done = try place(a, source, &config);
+        try testing.expectEqual(case.start, done.start);
+        try testing.expectEqual(case.start, done.out.state.missing);
+        try testing.expectEqual(0, done.out.moves.len);
+        try testing.expectEqualStrings(source, done.out.state.source);
+    }
+}
+
+test "places for parts keep to the rules" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config: ar.Config = .{ .layers = one_side, .movable = &.{.{ .parts = &.{"R1"}, .within_mm = 3 }} };
+    const zero: ar.geom.Point = .{ .x = 0, .y = 0 };
+    // Another part's space to the left, and nothing may be placed on the right.
+    const extra =
+        \\(footprint "u" (layer "F.Cu") (at 11.5 10) (property "Reference" "U1") (fp_rect (start -1.5 -4) (end 1.5 4) (layer "F.CrtYd")))
+        \\(zone (layers "F.Cu") (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints not_allowed)) (polygon (pts (xy 17 5) (xy 20 5) (xy 20 15) (xy 17 15))))
+    ;
+    for ([_][]const u8{ "", extra }, [_]bool{ true, false }) |more, free| {
+        const b = try loadBoard(a, try pluggedBoard(a, "", more));
+        const m: ar.Mover = try .init(a, &b, &config);
+        try testing.expectEqual(1, m.parts.len);
+        var left = false;
+        var right = false;
+        for (try m.placesFor(0, zero)) |by| {
+            left = left or by.x < -1.7;
+            right = right or by.x > 1.7;
+        }
+        try testing.expectEqual(free, left);
+        try testing.expectEqual(free, right);
+        // Never further from the first place than allowed.
+        for (try m.placesFor(0, .{ .x = 2, .y = 0 })) |by| try testing.expect(by.add(.{ .x = 2, .y = 0 }).len() < 3.02);
+    }
+    // Close to a pin: pad 1 starts out 10 mm from J1.
+    {
+        const near: ar.Config = .{ .layers = one_side, .movable = &.{.{ .parts = &.{"R1"}, .within_mm = 3, .near = "J1.1", .near_mm = 9 }} };
+        const b = try loadBoard(a, try pluggedBoard(a, "", ""));
+        const m: ar.Mover = try .init(a, &b, &near);
+        const places = try m.placesFor(0, zero);
+        try testing.expect(places.len > 0);
+        for (places) |by| try testing.expect(by.x < -0.9);
+        const wrong: ar.Config = .{ .movable = &.{.{ .parts = &.{"R1"}, .near = "J1.9" }} };
+        try testing.expectError(error.UnknownPin, ar.Mover.init(a, &b, &wrong));
+    }
+    // Next to the edge of the board it can't go further out.
+    const text = try std.mem.replaceOwned(u8, a, try pluggedBoard(a, "", ""), "(end 30 20)", "(end 30 11.8)");
+    const b = try loadBoard(a, text);
+    const m: ar.Mover = try .init(a, &b, &config);
+    for (try m.placesFor(0, zero)) |by| try testing.expect(by.y < 0.9);
+}

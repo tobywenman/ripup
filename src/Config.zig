@@ -34,6 +34,18 @@ pub const Match = struct {
     longer_mm: ?f64 = null,
 };
 
+/// Parts that may be moved a little if that makes room for a missing connection.
+pub const Movable = struct {
+    /// References, such as "R*" or "C12". Locked parts never move.
+    parts: []const []const u8,
+    /// How far from where it was.
+    within_mm: f64 = 1,
+    /// A pin such as "U1.A5" to stay close to: a pad on the same net, or any pad if none is,
+    /// must be within `near_mm`, from middle to middle.
+    near: []const u8 = "",
+    near_mm: f64 = 2,
+};
+
 /// Spacing of the routing grid.
 grid_mm: f64 = 0.1,
 /// Cost of one via.
@@ -81,6 +93,11 @@ clash_growth: f32 = 1.3,
 history_cost: f32 = 0.3,
 /// Most clean-up passes after everything is connected. They stop once one doesn't help.
 cleanup_passes: u32 = 6,
+/// When connections are still missing, room is made for them one at a time by rerouting the nets
+/// in their way. Stop after this many passes over them without success.
+repair_passes: u32 = 3,
+/// Parts to move if connections are still missing at the end. None unless listed.
+movable: []const Movable = &.{},
 /// Independent attempts with different net orders. The best one is kept.
 attempts: u32 = 16,
 /// Worker threads. 0 means one per CPU.
@@ -105,6 +122,7 @@ pub fn check(c: Config) !void {
     for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
     for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;
     for (c.match) |m| if (!(m.within_mm >= 0) or (m.from.len == 0) != (m.to.len == 0)) return error.BadConfig;
+    for (c.movable) |m| if (!(m.within_mm >= 0 and m.near_mm > 0)) return error.BadConfig;
     // The A* estimate assumes that no layer is cheaper than 1.
     for (c.layers) |l| if (l.cost < 1) return error.BadConfig;
 }

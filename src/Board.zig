@@ -27,8 +27,14 @@ pub const Item = struct {
     shapes: []const Shape,
     hole: ?Hole = null,
     kind: enum { pad, track, via },
-    /// Reference of the part a pad belongs to.
+    /// Reference of the part a pad belongs to, and its number in `footprints`.
     part: []const u8 = "",
+    footprint: ?u32 = null,
+    /// Name of the pad.
+    pin: []const u8 = "",
+    /// Where a track or via is in the file.
+    node: ?Node = null,
+    locked: bool = false,
     clearance: f64 = 0,
     /// Pads only.
     pos: Point = .{ .x = 0, .y = 0 },
@@ -37,6 +43,29 @@ pub const Item = struct {
     join: ?PourJoin = null,
     /// Direction of the thermal spokes, relative to the pad.
     spoke_angle: f64 = 90,
+
+    pub fn touches(a: Item, b: Item) bool {
+        return a.reaches(b) or b.reaches(a);
+    }
+    fn reaches(a: Item, b: Item) bool {
+        for (a.shapes) |x| for (b.shapes) |y| for (x.pts) |p| {
+            if (y.distance(p).d <= x.r + 1e-6) return true;
+        };
+        return false;
+    }
+};
+pub const max_court = 64;
+pub const Footprint = struct {
+    ref: []const u8,
+    /// Its position in the file.
+    at: Node,
+    pos: Point,
+    angle: f64,
+    back: bool,
+    locked: bool,
+    has_zone: bool,
+    /// Convex outline of the space it takes up.
+    court: []const Point,
 };
 pub const Zone = struct {
     net: u16,
@@ -48,7 +77,7 @@ pub const Zone = struct {
     thermal_gap: f64,
     join: enum { none, thermal, solid, thermal_holes_only },
 };
-pub const Keepout = struct { layers: LayerSet, outline: []const Point, tracks: bool, vias: bool, pour: bool };
+pub const Keepout = struct { layers: LayerSet, outline: []const Point, tracks: bool, vias: bool, pour: bool, pads: bool = false, parts: bool = false };
 
 source: []const u8,
 root: Node,
@@ -60,6 +89,7 @@ items: []const Item,
 zones: []const Zone,
 keepouts: []const Keepout,
 edges: []const Shape,
+footprints: []const Footprint = &.{},
 /// Of the middle of each copper layer below the top, in mm.
 depths: []const f64 = &@as([max_layers]f64, @splat(0)),
 
@@ -73,6 +103,7 @@ const Loader = struct {
     zones: std.ArrayList(Zone) = .empty,
     keepouts: std.ArrayList(Keepout) = .empty,
     edges: std.ArrayList(Shape) = .empty,
+    footprints: std.ArrayList(Footprint) = .empty,
 
     fn netId(l: *Loader, n: Node) !u16 {
         const c = n.child("net") orelse return no_net;
@@ -159,8 +190,47 @@ const Loader = struct {
             const part = for (f.items) |n| {
                 if (n.is("property") and std.mem.eql(u8, n.str(1) orelse "", "Reference")) break n.str(2) orelse "";
             } else "";
-            for (l.items.items[first..]) |*i| i.part = part;
+            for (l.items.items[first..]) |*i| {
+                i.part = part;
+                i.footprint = @intCast(l.footprints.items.len - 1);
+            }
+            l.footprints.items[l.footprints.items.len - 1].ref = part;
         }
+        var court: std.ArrayList(Point) = .empty;
+        var has_zone = false;
+        for (f.items) |n| {
+            if (n.is("zone")) has_zone = true;
+            const layer = n.childStr("layer") orelse continue;
+            if (!std.mem.endsWith(u8, layer, ".CrtYd") or !std.mem.startsWith(u8, n.tag(), "fp_")) continue;
+            if (n.is("fp_circle")) {
+                const c = try xyOf(n, "center");
+                const r = (try xyOf(n, "end")).sub(c).len() / @cos(std.math.pi / 8.0);
+                for (0..8) |i| {
+                    const t = std.math.tau * (@as(f64, @floatFromInt(i)) + 0.5) / 8;
+                    try court.append(l.arena, .{ .x = c.x + r * @cos(t), .y = c.y + r * @sin(t) });
+                }
+            } else if (n.is("fp_poly")) {
+                try court.appendSlice(l.arena, try l.points(n, .{ .x = 0, .y = 0 }, 0));
+            } else if (n.is("fp_arc")) {
+                try court.appendSlice(l.arena, try geom.arcPoints(l.arena, try xyOf(n, "start"), try xyOf(n, "mid"), try xyOf(n, "end")));
+            } else if (n.child("start") != null and n.child("end") != null) {
+                const a = try xyOf(n, "start");
+                const b = try xyOf(n, "end");
+                try court.appendSlice(l.arena, &.{ a, b });
+                if (n.is("fp_rect")) try court.appendSlice(l.arena, &.{ .{ .x = a.x, .y = b.y }, .{ .x = b.x, .y = a.y } });
+            }
+        }
+        for (court.items) |*p| p.* = p.rotate(angle).add(origin);
+        try l.footprints.append(l.arena, .{
+            .ref = "",
+            .at = at,
+            .pos = origin,
+            .angle = angle,
+            .back = f.childIs("layer", "B.Cu"),
+            .locked = f.childIs("locked", "yes"),
+            .has_zone = has_zone,
+            .court = try hull(l.arena, court.items),
+        });
         for (f.items) |n| {
             if (n.is("pad")) {
                 try l.pad(n, origin, angle, join, clearance);
@@ -240,6 +310,7 @@ const Loader = struct {
         if (layers.count() == 0 and hole == null) return; // paste or mask only
         try l.items.append(l.arena, .{
             .kind = .pad,
+            .pin = n.str(1) orelse "",
             .net = try l.netId(n),
             .layers = layers,
             .shapes = if (unplated) &.{} else shapes.items,
@@ -267,6 +338,8 @@ const Loader = struct {
                     .tracks = k.childIs("tracks", "not_allowed"),
                     .vias = k.childIs("vias", "not_allowed"),
                     .pour = k.childIs("copperpour", "not_allowed"),
+                    .pads = k.childIs("pads", "not_allowed"),
+                    .parts = k.childIs("footprints", "not_allowed"),
                 });
                 continue;
             }
@@ -294,7 +367,7 @@ const Loader = struct {
         const shapes = try l.arena.alloc(Shape, pts.len - 1);
         for (shapes, 0..) |*s, i| s.* = .{ .pts = pts[i .. i + 2], .r = r };
         const net = try l.netId(n);
-        try l.items.append(l.arena, .{ .kind = .track, .net = net, .layers = l.layerSet(n), .shapes = shapes });
+        try l.items.append(l.arena, .{ .kind = .track, .net = net, .layers = l.layerSet(n), .shapes = shapes, .node = n, .locked = n.childIs("locked", "yes") });
     }
 
     fn via(l: *Loader, n: Node) !void {
@@ -306,6 +379,8 @@ const Loader = struct {
         for (0..l.layers.items.len) |i| all.set(i);
         try l.items.append(l.arena, .{
             .kind = .via,
+            .node = n,
+            .locked = n.childIs("locked", "yes"),
             .net = net,
             .layers = all,
             .shapes = try l.arena.dupe(Shape, &.{.{ .pts = pts, .r = (try n.childNum("size") orelse return error.MissingWidth) / 2 }}),
@@ -343,6 +418,7 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, rules: Rules) !Board {
         .zones = l.zones.items,
         .keepouts = l.keepouts.items,
         .edges = l.edges.items,
+        .footprints = l.footprints.items,
         .depths = try layerDepths(arena, root, l.layers.items),
     };
 }
@@ -373,6 +449,37 @@ fn layerDepths(arena: std.mem.Allocator, root: Node, layers: []const Layer) ![]c
 
 pub fn classOf(b: Board, net: u16) Rules.Class {
     return b.rules.classes[b.nets[net].class];
+}
+
+/// The smallest convex outline around some points. If that takes too many corners, a box.
+fn hull(arena: std.mem.Allocator, pts: []Point) ![]const Point {
+    if (pts.len < 3) return &.{};
+    std.mem.sort(Point, pts, {}, struct {
+        fn f(_: void, a: Point, b: Point) bool {
+            return if (a.x == b.x) a.y < b.y else a.x < b.x;
+        }
+    }.f);
+    const out = try arena.alloc(Point, 2 * pts.len);
+    var n: usize = 0;
+    for ([_]bool{ false, true }) |back| {
+        const first = n;
+        for (0..pts.len) |i| {
+            const p = pts[if (back) pts.len - 1 - i else i];
+            while (n >= first + 2) : (n -= 1) {
+                const a = out[n - 2];
+                const b = out[n - 1];
+                if ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) > 1e-12) break;
+            }
+            out[n] = p;
+            n += 1;
+        }
+        n -= 1; // the next half starts with it
+    }
+    if (n < 3) return &.{};
+    if (n <= max_court) return out[0..n];
+    var box: geom.Box = .{};
+    for (pts) |p| box.include(p, 0);
+    return arena.dupe(Point, &.{ .{ .x = box.x0, .y = box.y0 }, .{ .x = box.x1, .y = box.y0 }, .{ .x = box.x1, .y = box.y1 }, .{ .x = box.x0, .y = box.y1 } });
 }
 
 fn xy(n: Node) !Point {
