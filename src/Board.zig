@@ -44,6 +44,12 @@ pub const Item = struct {
     /// Direction of the thermal spokes, relative to the pad.
     spoke_angle: f64 = 90,
 
+    pub fn box(a: Item) geom.Box {
+        var b: geom.Box = .{};
+        for (a.shapes) |s| b = b.with(s.box());
+        if (a.hole) |h| b = b.with(h.shape.box());
+        return b;
+    }
     pub fn touches(a: Item, b: Item) bool {
         return a.reaches(b) or b.reaches(a);
     }

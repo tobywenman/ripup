@@ -112,7 +112,10 @@ If connections are still missing at the end, Ripup tries small moves of these pa
 - A part takes along the tracks and vias that only it uses. Parts whose fixed tracks lead to something else stay.
 - `near` keeps a part close to a pin. Parts are never turned or put on the other side.
 - The output lists the old and new positions, for boards that are made by a script.
-- With a time limit, 70% of it goes to routing and up to 25% to moving parts. Big boards get few tries, as each needs a new grid.
+- With a time limit, 70% of it goes to routing and up to 25% to moving parts.
+- Most tries only look at the part of the board around the connection, and reroute only nets that lie within it. Boards with
+  copper areas to connect are routed as a whole each time, or get each find checked on the whole board if they are big.
+- With `.progress = true` it says which move closed which connection, and for the others how many tries failed.
 - Only one part moves per try, and each part on its own: groups that must keep their pattern should not be listed.
 
 ### Controlled impedance

@@ -565,6 +565,7 @@ fn place(a: std.mem.Allocator, source: []const u8, config: *const ar.Config) !st
         .routed = out.written(),
         .missing = result.missing,
         .gaps = try ar.Placer.gapsOf(a, &s, result),
+        .mates = s.mate,
     }, 4, null) };
 }
 

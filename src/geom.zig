@@ -35,6 +35,18 @@ pub const Box = struct {
         b.x1 = @max(b.x1, p.x + r);
         b.y1 = @max(b.y1, p.y + r);
     }
+    pub fn with(a: Box, b: Box) Box {
+        return .{ .x0 = @min(a.x0, b.x0), .y0 = @min(a.y0, b.y0), .x1 = @max(a.x1, b.x1), .y1 = @max(a.y1, b.y1) };
+    }
+    pub fn grown(b: Box, r: f64) Box {
+        return .{ .x0 = b.x0 - r, .y0 = b.y0 - r, .x1 = b.x1 + r, .y1 = b.y1 + r };
+    }
+    pub fn meets(a: Box, b: Box) bool {
+        return a.x0 <= b.x1 and b.x0 <= a.x1 and a.y0 <= b.y1 and b.y0 <= a.y1;
+    }
+    pub fn holds(a: Box, b: Box) bool {
+        return a.x0 <= b.x0 and a.y0 <= b.y0 and b.x1 <= a.x1 and b.y1 <= a.y1;
+    }
 };
 
 pub const Distance = struct {

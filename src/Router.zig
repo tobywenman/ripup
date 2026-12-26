@@ -1289,19 +1289,25 @@ fn repair(r: *Router, nets: []const u16, pours: []const u16) !void {
         };
         for (todo.items) |net| {
             if (r.stop) |s| if (s.cleanup()) return;
-            if (r.missingIn(net) > 0 and try r.makeRoom(net, pours, effort)) idle = 0;
+            if (r.missingIn(net) > 0 and try r.makeRoom(net, pours, effort)) {
+                idle = 0;
+                if (r.show_progress) std.debug.print("  closed {s}: {d} connections missing\n", .{ r.s.board.nets[net].name, r.missingAll() });
+            }
             try r.tidy();
         }
         if (r.show_progress) {
-            var missing: usize = 0;
-            for (r.nets) |n| missing += n.gaps.items.len;
-            std.debug.print("  repair: {d} connections missing\n", .{missing});
+            std.debug.print("  repair: {d} connections missing\n", .{r.missingAll()});
         }
     }
 }
 fn gaveUp(r: *Router, net: u16) bool {
     for (r.nets[net].unit) |m| if (std.mem.indexOfScalar(u16, r.given_up, m) != null) return true;
     return false;
+}
+fn missingAll(r: *Router) usize {
+    var n: usize = 0;
+    for (r.nets) |x| n += x.gaps.items.len;
+    return n;
 }
 fn missingIn(r: *Router, net: u16) usize {
     var n: usize = 0;

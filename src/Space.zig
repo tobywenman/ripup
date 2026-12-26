@@ -89,17 +89,23 @@ pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config
     if (shifts.len > 1) for (shifts) |shift| {
         var temp: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         defer temp.deinit();
-        var s = try build(temp.allocator(), board, config, only, shift, true);
+        var s = try build(temp.allocator(), board, config, only, null, shift, true);
         defer s.deinit();
         const trapped = try s.countTrapped(temp.allocator());
         if (trapped < best.trapped) best = .{ .shift = shift, .trapped = trapped };
     };
-    return build(arena, board, config, only, best.shift, false);
+    return build(arena, board, config, only, null, best.shift, false);
 }
 
 /// With a shift that is known to suit the board.
 pub fn initShifted(arena: std.mem.Allocator, board: *const Board, config: *const Config, shift: Point) !Space {
-    return build(arena, board, config, null, shift, false);
+    return build(arena, board, config, null, null, shift, false);
+}
+
+/// Just a part of the board, for nets that lie within it. Grid points are where they would be
+/// for the whole board.
+pub fn initWindow(arena: std.mem.Allocator, board: *const Board, config: *const Config, only: []const u16, window: geom.Box, shift: Point) !Space {
+    return build(arena, board, config, only, window, shift, false);
 }
 
 pub fn deinit(s: *Space) void {
@@ -114,13 +120,13 @@ pub fn deinit(s: *Space) void {
 const margin_mm = 8;
 
 /// A `trial` has only what `countTrapped` needs, and leaves out the nets with a pour.
-fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, only: ?[]const u16, shift: Point, trial: bool) !Space {
+fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, only: ?[]const u16, window: ?geom.Box, shift: Point, trial: bool) !Space {
     const g = config.grid_mm;
     var box: geom.Box = .{};
     for (board.edges) |e| for (e.pts) |p| box.include(p, 0);
     if (only) |nets| {
-        var part: geom.Box = .{};
-        for (board.items) |i| if (std.mem.indexOfScalar(u16, nets, i.net) != null) {
+        var part: geom.Box = window orelse .{};
+        if (window == null) for (board.items) |i| if (std.mem.indexOfScalar(u16, nets, i.net) != null) {
             for (i.shapes) |shape| for (shape.pts) |p| part.include(p, shape.r + margin_mm);
         };
         box = .{ .x0 = @max(box.x0, part.x0), .y0 = @max(box.y0, part.y0), .x1 = @min(box.x1, part.x1), .y1 = @min(box.y1, part.y1) };

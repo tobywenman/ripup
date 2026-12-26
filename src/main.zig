@@ -180,9 +180,10 @@ const Run = struct {
             .routed = out.written(),
             .missing = best.missing,
             .gaps = try ar.Placer.gapsOf(r.arena, space, best),
+            .mates = space.mate,
         }, r.threads, stopAt(r.io, r.began, total * 0.95));
         std.debug.print("moving parts: {d} tries, {d} parts moved, {d} connections missing instead of {d}\n", .{ found.tries, found.moves.len, found.state.missing, best.missing });
-        if (found.moves.len == 0) return null;
+        if (found.state.missing >= best.missing) return null;
         const old = try ar.Board.load(r.arena, found.state.routed, r.rules);
         const new_space = try r.arena.create(ar.Space);
         const kept_board = try r.arena.create(ar.Board);

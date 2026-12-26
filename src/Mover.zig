@@ -71,6 +71,13 @@ pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config
     return .{ .arena = arena, .board = board, .config = config, .parts = parts.items };
 }
 
+/// Marks the items of all parts that may move, except those on a net in `keep`.
+pub fn without(m: Mover, keep: []const bool, gone: []bool) void {
+    for (m.parts) |part| for (part.items) |k| {
+        gone[k] = !keep[m.board.items[k].net];
+    };
+}
+
 fn findGroups(arena: std.mem.Allocator, b: *const Board, group: []usize) !void {
     for (group, 0..) |*g, i| g.* = i;
     // Only pieces of the same net can be joined.
@@ -181,7 +188,6 @@ fn fits(m: Mover, part: usize, by: Point) bool {
 fn itemFits(m: Mover, p: Part, x: Board.Item, by: Point) bool {
     const b = m.board;
     const rules = b.rules;
-    const clearance = @max(x.clearance, b.classOf(x.net).clearance);
     for (x.shapes) |shape| {
         for (b.edges) |e| if (apart(shape, by, e) < rules.edge_clearance) return false;
         for (b.keepouts) |z| {
@@ -194,7 +200,26 @@ fn itemFits(m: Mover, p: Part, x: Board.Item, by: Point) bool {
         }
     }
     for (b.items, 0..) |y, i| {
-        if (std.mem.indexOfScalar(usize, p.items, i) != null) continue;
+        if (std.mem.indexOfScalar(usize, p.items, i) == null and !m.clear(x, by, y)) return false;
+    }
+    // Nets that are left alone hang on their copper areas.
+    for (m.config.skip_nets) |name| if (std.mem.eql(u8, name, b.nets[x.net].name)) {
+        if (x.kind == .track) break;
+        const at = if (x.kind == .pad) x.pos else x.shapes[0].pts[0];
+        for (b.zones) |z| {
+            if (z.net != x.net or z.layers.intersectWith(x.layers).count() == 0 or !geom.insidePolygon(z.outline, at)) continue;
+            if (!geom.insidePolygon(z.outline, at.add(by))) return false;
+        }
+    };
+    return true;
+}
+
+/// Does a piece of the part, once moved, keep its distance from something that stays?
+fn clear(m: Mover, x: Board.Item, by: Point, y: Board.Item) bool {
+    const b = m.board;
+    const rules = b.rules;
+    const clearance = @max(x.clearance, b.classOf(x.net).clearance);
+    {
         const other = y.net != x.net or x.net == Board.no_net;
         const need = @max(clearance, y.clearance, b.classOf(y.net).clearance);
         if (x.layers.intersectWith(y.layers).count() > 0) for (x.shapes) |xs| for (y.shapes) |ys| {
@@ -213,15 +238,6 @@ fn itemFits(m: Mover, p: Part, x: Board.Item, by: Point) bool {
             if (y.kind == .via and x.kind == .pad and x.hole == null) for (x.shapes) |xs| if (apart(xs, by, g.shape) <= 0) return false;
         }
     }
-    // Nets that are left alone hang on their copper areas.
-    for (m.config.skip_nets) |name| if (std.mem.eql(u8, name, b.nets[x.net].name)) {
-        if (x.kind == .track) break;
-        const at = if (x.kind == .pad) x.pos else x.shapes[0].pts[0];
-        for (b.zones) |z| {
-            if (z.net != x.net or z.layers.intersectWith(x.layers).count() == 0 or !geom.insidePolygon(z.outline, at)) continue;
-            if (!geom.insidePolygon(z.outline, at.add(by))) return false;
-        }
-    };
     return true;
 }
 
@@ -253,6 +269,35 @@ fn overlap(a: []const Point, b: []const Point) bool {
         o.* = .{ .x = centre.x + d.x * f, .y = centre.y + d.y * f };
     }
     return apart(.{ .pts = small[0..a.len] }, .{ .x = 0, .y = 0 }, .{ .pts = b }) <= 0;
+}
+
+/// Would the moved part keep clear of these pieces of copper?
+pub fn clearOf(m: Mover, move: Move, others: []const Board.Item) bool {
+    for (m.parts[move.part].items) |k| for (others) |y| if (!m.clear(m.board.items[k], move.by, y)) return false;
+    return true;
+}
+/// The space a part takes up, with its own tracks and vias.
+pub fn boxOf(m: Mover, part: usize) geom.Box {
+    var box: geom.Box = .{};
+    for (m.board.footprints[m.parts[part].footprint].court) |p| box.include(p, 0);
+    for (m.parts[part].items) |k| box = box.with(m.board.items[k].box());
+    return box;
+}
+/// All copper on the board, with a part moved.
+pub fn itemsAfter(m: Mover, arena: std.mem.Allocator, move: Move) ![]Board.Item {
+    const items = try arena.dupe(Board.Item, m.board.items);
+    for (m.parts[move.part].items) |k| {
+        const x = &items[k];
+        const shapes = try arena.dupe(Shape, x.shapes);
+        for (shapes) |*s| s.pts = try movedPoints(arena, s.pts, move.by);
+        x.shapes = shapes;
+        x.pos = x.pos.add(move.by);
+        if (x.hole) |*h| h.shape.pts = try movedPoints(arena, h.shape.pts, move.by);
+    }
+    return items;
+}
+fn movedPoints(arena: std.mem.Allocator, pts: []const Point, by: Point) ![]const Point {
+    return shifted(try arena.alloc(Point, pts.len), pts, by);
 }
 
 /// The board file with a part moved.
