@@ -542,14 +542,14 @@ fn stepUntangle(p: *Placer, a: std.mem.Allocator, l: *const Local, cases: []cons
         if (k.failed.load(.monotonic)) return error.OutOfMemory;
         var taken = false;
         for (all.items) |x| if (x.tracks) |tracks| {
-            if (taken) try p.again.append(p.gpa, .{ .net = x.net, .seed = x.seed }) else taken = try p.take(a, l, x.net, tracks);
+            if (taken) try p.again.append(p.gpa, .{ .net = x.net, .seed = x.seed }) else taken = try p.take(a, l, tracks);
         };
         if (taken) return true;
     }
     return false;
 }
 /// Makes these tracks the new state.
-fn take(p: *Placer, a: std.mem.Allocator, l: *const Local, net: u16, tracks: []const Board.Item) !bool {
+fn take(p: *Placer, a: std.mem.Allocator, l: *const Local, tracks: []const Board.Item) !bool {
     const source = p.state.source;
     const end = std.mem.lastIndexOfScalar(u8, source, ')').?;
     var out: std.Io.Writer.Allocating = .init(a);
@@ -569,7 +569,7 @@ fn take(p: *Placer, a: std.mem.Allocator, l: *const Local, net: u16, tracks: []c
     var s: State = .{ .source = source, .routed = out.written(), .missing = gaps.items.len, .gaps = gaps.items, .mates = p.state.mates };
     if (l.anyPour()) s = try p.whole(a, s.source, s.routed, &.{});
     if (s.missing >= p.state.missing or try p.splitsPair(a, s)) return false;
-    if (p.show_progress) std.debug.print("  {s} closed by making room: {d} connections missing\n", .{ l.board.nets[net].name, s.missing });
+    if (p.show_progress) std.debug.print("  {s} closed by making room: {d} connections missing\n", .{ try p.closedBy(a, l.board, s.gaps), s.missing });
     p.state = .{ .source = p.state.source, .routed = try p.arena.dupe(u8, s.routed), .missing = s.missing, .gaps = try p.arena.dupe(Gap, s.gaps), .mates = p.state.mates };
     return true;
 }
@@ -732,6 +732,26 @@ fn lengths(p: *Placer, a: std.mem.Allocator, s: State) ![]const f64 {
     for (s.gaps) |g| out[g.net] = std.math.nan(f64);
     return out;
 }
+/// Names the nets with fewer open connections than before. That need not be the net that a try
+/// was made for, and others may have opened.
+fn closedBy(p: *Placer, a: std.mem.Allocator, board: *const Board, gaps: []const Gap) ![]const u8 {
+    const change = try a.alloc(i32, board.nets.len);
+    @memset(change, 0);
+    for (p.state.gaps) |g| change[g.net] -= 1;
+    for (gaps) |g| change[g.net] += 1;
+    var out: std.Io.Writer.Allocating = .init(a);
+    for ([_]i32{ -1, 1 }) |sign| {
+        var first = true;
+        for (change, board.nets) |n, net| if (n * sign > 0) {
+            try out.writer.writeAll(if (!first) ", " else if (sign > 0) " (but not " else "");
+            try out.writer.writeAll(net.name);
+            if (@abs(n) > 1) try out.writer.print(" ({d})", .{@abs(n)});
+            first = false;
+        };
+        if (sign > 0 and !first) try out.writer.writeAll(" any more)");
+    }
+    return out.written();
+}
 fn accept(p: *Placer, l: *const Local, x: *Look) !bool {
     var s = x.state.?;
     if (l.anyPour()) {
@@ -740,7 +760,7 @@ fn accept(p: *Placer, l: *const Local, x: *Look) !bool {
     }
     if (try p.splitsPair(x.arena.allocator(), s)) return false;
     if (p.show_progress) {
-        const name = l.board.nets[x.net].name;
+        const name = try p.closedBy(x.arena.allocator(), l.board, s.gaps);
         if (x.part) |k| {
             std.debug.print("  moving {s} by {d:.2}, {d:.2} closes {s}: {d} connections missing\n", .{ l.board.footprints[l.m.parts[k].footprint].ref, x.by.x + 0.0, x.by.y + 0.0, name, s.missing });
         } else std.debug.print("  {s} closed by routing {d} nets again: {d} connections missing\n", .{ name, if (x.again) |n| n.len else 0, s.missing });

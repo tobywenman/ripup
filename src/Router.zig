@@ -36,8 +36,8 @@ pub const Link = struct {
 pub const Apart = struct { net: u16, mate: u16, by: f64 };
 pub const Result = struct {
     links: []const []const Link,
-    /// Per net: its half of a differential pair.
-    wires: []const ?Wire,
+    /// Per net: its half of each stretch where a differential pair runs side by side.
+    wires: []const []const Wire,
     /// Per net: all its tracks and vias, if they are not all on the grid because some were made
     /// longer, or come from an earlier result. Replaces the others.
     tuned: []const ?[]const Stroke,
@@ -94,7 +94,7 @@ const Net = struct {
     /// Grid points of its new vias. Only kept up to date while the net is being routed.
     vias: std.ArrayList(u32) = .empty,
     gaps: std.ArrayList(u32) = .empty,
-    wire: ?Wire = null,
+    wires: []const Wire = &.{},
     /// See `Result.tuned`.
     tuned: ?[]const Stroke = null,
     /// The nets that are routed together with this one, itself first. Empty for the second
@@ -218,26 +218,56 @@ const Worker = struct {
         const unit = r.nets[net].unit;
         if (unit.len < 2) return w.route(net);
         // If a net can't get to its end of the pair, there may be more room further from the pads.
-        for ([_]usize{ 0, 8, 16 }) |off| {
-            // Under a chip the pair may only have room some way from its pads.
-            const wires = for ([_]f64{ 1, 2, 4 }) |times| {
-                if (try w.findWires(unit, times * r.s.config.pair_fan_mm, off)) |x| break x;
-            } else break;
-            if (try w.routeBoth(unit, wires)) return;
-            for (unit) |m| r.ripUpOne(m);
+        var temp: std.heap.ArenaAllocator = .init(r.gpa);
+        defer temp.deinit();
+        const all = try w.legs(temp.allocator(), unit);
+        // If that is too much, only the longest leg.
+        for ([_]usize{ all.len, 1 }, 0..) |count, i| {
+            if (all.len < count or (i == 1 and all.len == 1)) break;
+            for ([_]usize{ 0, 8, 16 }) |off| {
+                const wires = try w.wiresFor(unit, all[0..count], off);
+                if (wires[0].len == 0) break;
+                if (try w.routeBoth(unit, wires)) return;
+                for (unit) |m| r.ripUpOne(m);
+            }
         }
-        _ = try w.routeBoth(unit, null);
+        _ = try w.routeBoth(unit, @splat(&.{}));
+    }
+
+    /// Side by side tracks for as many of the legs as have room, clear of each other.
+    fn wiresFor(w: *Worker, unit: []const u16, some: []const Leg, off: usize) ![2][]const Wire {
+        const r = w.r;
+        const s = r.s;
+        const keep = w.arena.allocator();
+        var out: [2]std.ArrayList(Wire) = @splat(.empty);
+        defer w.forget();
+        const c = s.board.nets[unit[0]].class;
+        for (some, 1..) |leg, n| {
+            // Under a chip the pair may only have room some way from its pads.
+            const found = for ([_]f64{ 1, 2, 4 }) |times| {
+                if (try w.findWires(unit, leg, times * s.config.pair_fan_mm, off)) |x| break x;
+            } else continue;
+            for (&out, found) |*list, x| try list.append(keep, x);
+            if (n == some.len) break;
+            w.forget();
+            for (unit, out) |m, list| {
+                r.nets[m].wires = list.items;
+                defer r.nets[m].wires = &.{};
+                try w.keepAway(m, &.{ s.pair_kind[c], s.lead_kind[c] });
+            }
+        }
+        return .{ out[0].items, out[1].items };
     }
 
     /// Routes the rest of a pair. Returns false if something is still missing.
-    fn routeBoth(w: *Worker, unit: []const u16, wires: ?[2]Wire) !bool {
+    fn routeBoth(w: *Worker, unit: []const u16, wires: [2][]const Wire) !bool {
         const r = w.r;
         // The first net keeps clear of the other's wire, the second of all of the first. If the
         // first gets in the way of the second, they swap.
         for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
             for (unit, 0..) |m, i| {
                 r.ripUpOne(m);
-                r.nets[m].wire = if (wires) |x| x[i] else null;
+                r.nets[m].wires = wires[i];
             }
             for (order) |i| {
                 try w.keepClearOf(unit[1 - i]);
@@ -250,12 +280,15 @@ const Worker = struct {
     }
 
     pub fn keepClearOf(w: *Worker, other: u16) !void {
+        const s = w.r.s;
+        const c = s.board.nets[other].class;
+        try w.keepAway(other, &.{ s.track_kind[c], s.mid_kind[c], s.neck_kind[c], s.lead_kind[c], s.via_kind[c], s.small_kind[c] });
+    }
+    fn keepAway(w: *Worker, other: u16, kinds: []const usize) !void {
         const r = w.r;
         const s = r.s;
         const class = s.board.classOf(other);
-        const c = s.board.nets[other].class;
         try r.strokesOf(other, &w.strokes);
-        const kinds = [_]usize{ s.track_kind[c], s.mid_kind[c], s.neck_kind[c], s.lead_kind[c], s.via_kind[c], s.small_kind[c] };
         for (kinds, 0..) |k, i| {
             if (std.mem.indexOfScalar(usize, kinds[0..i], k) != null) continue;
             const kind = s.kinds[k];
@@ -282,8 +315,11 @@ const Worker = struct {
 
     const Station = struct { at: Point, pads: [2]Point, layers: u32, terms: [2]usize };
 
-    /// Pads of the two nets that belong together, as the two ends of the pair's run.
-    pub fn stations(w: *Worker, a: std.mem.Allocator, unit: []const u16) !?[2]Station {
+    /// From one place where the two nets have pads next to each other to another.
+    const Leg = [2]Station;
+
+    /// The tree that joins these places, longest leg first. Short ones are left out.
+    pub fn legs(w: *Worker, a: std.mem.Allocator, unit: []const u16) ![]const Leg {
         const r = w.r;
         const s = r.s;
         const most_apart = 8;
@@ -310,31 +346,33 @@ const Worker = struct {
             const n = r.middle(nodes[1]);
             try list.append(a, .{ .at = .{ .x = (p.x + n.x) / 2, .y = (p.y + n.y) / 2 }, .pads = .{ p, n }, .layers = r.bounds(nodes[0]).layers & r.bounds(nodes[1]).layers, .terms = .{ best.i, best.j } });
         }
-        // With more than two, the longest leg of the tree that joins them runs as a pair.
-        if (list.items.len < 2) return null;
+        var out: std.ArrayList(Leg) = .empty;
         var joined: usize = 1;
-        var longest: struct { d: f64 = 0, ends: [2]Station = undefined } = .{};
         while (joined < list.items.len) : (joined += 1) {
             var next: struct { d: f64 = std.math.inf(f64), from: usize = 0, to: usize = 0 } = .{};
             for (list.items[0..joined], 0..) |x, i| for (list.items[joined..], joined..) |y, j| {
                 const d = x.at.sub(y.at).len();
                 if (d < next.d) next = .{ .d = d, .from = i, .to = j };
             };
-            if (next.d > longest.d) longest = .{ .d = next.d, .ends = .{ list.items[next.from], list.items[next.to] } };
+            if (next.d > most_short) try out.append(a, .{ list.items[next.from], list.items[next.to] });
             std.mem.swap(Station, &list.items[joined], &list.items[next.to]);
         }
-        return if (longest.d > most_short) longest.ends else null;
+        std.mem.sort(Leg, out.items, {}, struct {
+            fn f(_: void, x: Leg, y: Leg) bool {
+                return x[0].at.sub(x[1].at).len() > y[0].at.sub(y[1].at).len();
+            }
+        }.f);
+        return out.items;
     }
 
     /// Finds a way for both nets of a pair side by side, on one layer, from near one pair of
     /// pads to near another.
-    fn findWires(w: *Worker, unit: []const u16, fan: f64, least_off: usize) !?[2]Wire {
+    fn findWires(w: *Worker, unit: []const u16, ends: Leg, fan: f64, least_off: usize) !?[2]Wire {
         const r = w.r;
         const s = r.s;
         var temp: std.heap.ArenaAllocator = .init(r.gpa);
         defer temp.deinit();
         const a = temp.allocator();
-        const ends = try w.stations(a, unit) orelse return null;
         const net = unit[0];
         const class = s.board.nets[net].class;
         const k = s.pair_kind[class];
@@ -351,7 +389,7 @@ const Worker = struct {
         var it = s.near(.{ .pts = &.{ends[0].at} }, fan);
         while (it.next()) |xy| for (s.routable, 0..) |ok, l| {
             const node: u32 = @intCast(l * s.area + xy);
-            if (!ok or (s.own[k][node] != 0 and s.own[k][node] != owner) or (r.strict and r.users[k][node] > 0)) continue;
+            if (!ok or (s.own[k][node] != 0 and s.own[k][node] != owner) or (r.strict and r.users[k][node] > 0) or w.avoid[k][node]) continue;
             const p = s.point(xy);
             const cost: f32 = @floatCast(apart * p.sub(ends[0].at).len() + w.viasTo(ends[0], l));
             w.at[node] = .{ .cost = cost, .seen = w.search, .from = start };
@@ -376,7 +414,7 @@ const Worker = struct {
             const from = w.at[node].from;
             for (0..8) |d| {
                 const next: u32 = @intCast(@as(i64, node) + dy[d] * @as(i64, s.w) + dx[d]);
-                if (s.own[k][next] != 0 and s.own[k][next] != owner) continue;
+                if ((s.own[k][next] != 0 and s.own[k][next] != owner) or w.avoid[k][next]) continue;
                 const users = r.users[k][next];
                 if (r.strict and users > 0) continue;
                 const len: f32 = @floatCast(if (d % 2 == 0) s.grid else s.grid * std.math.sqrt2);
@@ -521,7 +559,7 @@ const Worker = struct {
             const gy = (from.y + (to.y - from.y) * t - s.origin.y) / s.grid;
             for ([_]f64{ @floor(gx + 1e-6), @ceil(gx - 1e-6) }) |x| for ([_]f64{ @floor(gy + 1e-6), @ceil(gy - 1e-6) }) |y| {
                 const n = node / s.area * s.area + @as(u32, @intFromFloat(y)) * s.w + @as(u32, @intFromFloat(x));
-                if (!r.isOpen(lead, net, n)) return false;
+                if (!r.isOpen(lead, net, n) or w.avoid[lead][n]) return false;
             };
         }
         return true;
@@ -554,7 +592,7 @@ const Worker = struct {
             }
         }
 
-        if (n.wire) |wire| {
+        for (n.wires) |wire| {
             var piece: Piece = .{ .nodes = .empty, .box = r.bounds(&wire.ends) };
             for (wire.ends) |node| {
                 w.setLabel(node, @intCast(pieces.items.len));
@@ -576,7 +614,7 @@ const Worker = struct {
             }
             left -= 1;
             const found = w.findPath(net, pieces.items, @intCast(current), if ((r.strict and n.pour == null) or w.avoided.items.len > 0) 200_000 else std.math.maxInt(usize)) catch |e| switch (e) {
-                error.LongSearch => if (n.wire != null or (r.quick and r.strict)) null else if (try w.shutIn(a, net, pieces.items)) |p| {
+                error.LongSearch => if (n.wires.len > 0 or (r.quick and r.strict)) null else if (try w.shutIn(a, net, pieces.items)) |p| {
                     try n.gaps.append(w.arena.allocator(), pieces.items[p].nodes.items[0]);
                     for (pieces.items[p].nodes.items) |node| w.label[node].of = 0;
                     pieces.items[p].nodes = .empty;
@@ -1056,7 +1094,7 @@ fn tidy(r: *Router) !void {
         n.links = .fromOwnedSlice(try copyLinks(a, n.links.items));
         n.gaps = .fromOwnedSlice(try a.dupe(u32, n.gaps.items));
         n.vias = .empty;
-        if (n.wire) |*x| x.* = try copyWire(a, x.*);
+        n.wires = try copyWires(a, n.wires);
     }
     r.kept.deinit();
     r.kept = arena;
@@ -1068,10 +1106,12 @@ fn copyLinks(a: std.mem.Allocator, links: []const Link) ![]Link {
     return out;
 }
 
-fn copyWire(a: std.mem.Allocator, x: Wire) !Wire {
-    var out = x;
-    out.pts = try a.dupe(Point, x.pts);
-    out.centre = try a.dupe(u32, x.centre);
+fn copyWires(a: std.mem.Allocator, wires: []const Wire) ![]const Wire {
+    const out = try a.dupe(Wire, wires);
+    for (out) |*x| {
+        x.pts = try a.dupe(Point, x.pts);
+        x.centre = try a.dupe(u32, x.centre);
+    }
     return out;
 }
 
@@ -1099,7 +1139,7 @@ pub fn routeOne(r: *Router, net: u16) !void {
 pub fn show(r: *Router, from: Result, net: u16) !void {
     const n = &r.nets[net];
     n.links = .fromOwnedSlice(try copyLinks(r.arena, from.links[net]));
-    n.wire = from.wires[net];
+    n.wires = from.wires[net];
     n.tuned = from.tuned[net];
 }
 /// The grid points where the net's paths start and end.
@@ -1258,12 +1298,12 @@ fn takeOver(r: *Router, from: *const Resume, pours: []const u16) !Result {
 /// Evens out the lengths of nets that belong together, starting from the best result.
 fn tune(r: *Router, best: *Result, pours: []const u16) !void {
     for (r.nets, 0..) |_, i| r.ripUpOne(@intCast(i));
-    for (r.nets, best.links, best.gaps, best.wires, best.tuned, 0..) |*n, links, gaps, wire, tuned, i| {
+    for (r.nets, best.links, best.gaps, best.wires, best.tuned, 0..) |*n, links, gaps, wires, tuned, i| {
         if (!n.active) continue;
         n.tuned = tuned;
         n.links = .fromOwnedSlice(try r.arena.dupe(Link, links));
         n.gaps = .fromOwnedSlice(try r.arena.dupe(u32, gaps));
-        n.wire = wire;
+        n.wires = wires;
         n.routed = true;
         try r.occupyOne(@intCast(i));
     }
@@ -1288,7 +1328,7 @@ fn isOpen(r: *Router, kind: usize, net: u16, i: u32) bool {
 const Old = struct {
     links: [2][]const Link = @splat(&.{}),
     gaps: [2][]const u32 = @splat(&.{}),
-    wires: [2]?Wire = @splat(null),
+    wires: [2][]const Wire = @splat(&.{}),
     tuned: [2]?[]const Stroke = @splat(null),
     missing: usize = 0,
     cost: f64 = 0,
@@ -1302,7 +1342,7 @@ fn apartOf(r: *Router, net: u16) f64 {
     var length: [2]f64 = undefined;
     for (unit, &length) |m, *l| {
         const n = r.nets[m];
-        l.* = r.netCost(m, n.links.items, n.wire, n.tuned).length;
+        l.* = r.netCost(m, n.links.items, n.wires, n.tuned).length;
     }
     return @abs(length[0] - length[1]);
 }
@@ -1318,10 +1358,10 @@ fn old(r: *Router, net: u16) Old {
         const n = r.nets[m];
         out.links[i] = n.links.items;
         out.gaps[i] = n.gaps.items;
-        out.wires[i] = n.wire;
+        out.wires[i] = n.wires;
         out.tuned[i] = n.tuned;
         out.missing += n.gaps.items.len;
-        out.cost += r.netCost(m, n.links.items, n.wire, n.tuned).cost;
+        out.cost += r.netCost(m, n.links.items, n.wires, n.tuned).cost;
     }
     return out;
 }
@@ -1517,17 +1557,17 @@ fn worse(r: *Router, net: u16, before: Old) bool {
 fn result(r: *Router, rounds: u32) !Result {
     const links = try r.arena.alloc([]const Link, r.nets.len);
     const gaps = try r.arena.alloc([]const u32, r.nets.len);
-    const wires = try r.arena.alloc(?Wire, r.nets.len);
+    const wires = try r.arena.alloc([]const Wire, r.nets.len);
     const tuned = try r.arena.alloc(?[]const Stroke, r.nets.len);
     for (r.nets, tuned) |n, *x| x.* = if (n.tuned) |y| try r.arena.dupe(Stroke, y) else null;
     var out: Result = .{ .links = links, .wires = wires, .tuned = tuned, .gaps = gaps, .missing = 0, .cost = 0, .vias = 0, .length_mm = 0, .rounds = rounds };
     var in_pairs: f64 = 0;
     var side_by_side: f64 = 0;
-    for (r.nets, links, gaps, wires, 0..) |n, *l, *gap, *wire, i| {
+    for (r.nets, links, gaps, wires, 0..) |n, *l, *gap, *x, i| {
         gap.* = try r.arena.dupe(u32, n.gaps.items);
         l.* = try copyLinks(r.arena, n.links.items);
-        wire.* = if (n.wire) |x| try copyWire(r.arena, x) else null;
-        const c = r.netCost(@intCast(i), l.*, n.wire, n.tuned);
+        x.* = try copyWires(r.arena, n.wires);
+        const c = r.netCost(@intCast(i), l.*, n.wires, n.tuned);
         if (r.isPaired(@intCast(i))) {
             in_pairs += c.length;
             side_by_side += c.wire;
@@ -1553,9 +1593,9 @@ fn isPaired(r: *Router, net: u16) bool {
     return r.nets[net].unit.len != 1 and r.nets[net].active;
 }
 
-/// `length` includes the `wire`.
-fn netCost(r: *Router, net: u16, links: []const Link, wire: ?Wire, tuned: ?[]const Stroke) struct { cost: f64, vias: u32, length: f64, wire: f64 } {
-    if (tuned) |x| return r.strokesCost(net, wire, x);
+/// `length` includes that of the `wires`.
+fn netCost(r: *Router, net: u16, links: []const Link, wires: []const Wire, tuned: ?[]const Stroke) struct { cost: f64, vias: u32, length: f64, wire: f64 } {
+    if (tuned) |x| return r.strokesCost(net, wires, x);
     const apart: f64 = if (r.isPaired(net)) r.s.config.pair_split_cost else 1;
     var cost: f64 = 0;
     var vias: u32 = 0;
@@ -1571,22 +1611,29 @@ fn netCost(r: *Router, net: u16, links: []const Link, wire: ?Wire, tuned: ?[]con
         }
     };
     var beside: f64 = 0;
-    if (wire) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |a, b| {
-        beside += a.sub(b).len();
-    };
-    if (wire) |x| cost += beside * r.s.layer_cost[x.layer];
+    for (wires) |x| {
+        const len = lengthOf(x);
+        beside += len;
+        cost += len * r.s.layer_cost[x.layer];
+    }
     return .{ .cost = cost, .vias = vias, .length = length + beside, .wire = beside };
 }
 
-fn strokesCost(r: *Router, net: u16, wire: ?Wire, strokes: []const Stroke) @TypeOf(r.netCost(net, &.{}, null, null)) {
+fn lengthOf(x: Wire) f64 {
+    var sum: f64 = 0;
+    for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |a, b| sum += a.sub(b).len();
+    return sum;
+}
+
+fn strokesCost(r: *Router, net: u16, wires: []const Wire, strokes: []const Stroke) @TypeOf(r.netCost(net, &.{}, &.{}, null)) {
     const s = r.s;
     const paired = r.isPaired(net);
     const class = s.board.classOf(net);
-    var out: @TypeOf(r.netCost(net, &.{}, null, null)) = .{ .cost = 0, .vias = 0, .length = 0, .wire = 0 };
+    var out: @TypeOf(r.netCost(net, &.{}, &.{}, null)) = .{ .cost = 0, .vias = 0, .length = 0, .wire = 0 };
     for (strokes) |x| if (x.layer) |layer| {
         const len = x.pts[1].sub(x.pts[0]).len();
         var beside: f64 = 0;
-        if (paired and wire == null) if (r.nets[s.mate[net]].tuned) |others| for (others) |y|
+        if (paired and wires.len == 0) if (r.nets[s.mate[net]].tuned) |others| for (others) |y|
             if (y.layer != null and y.layer.? == layer) {
                 beside += besideFor(x.pts, y.pts, class.pair_width + class.pair_gap);
             };
@@ -1600,9 +1647,7 @@ fn strokesCost(r: *Router, net: u16, wire: ?Wire, strokes: []const Stroke) @Type
         out.vias += 1;
         out.cost += s.config.via_cost * r.factor(if (x.half < s.viaKind(net, .full).r - 1e-6) .narrow else .full);
     };
-    if (wire) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |a, b| {
-        out.wire += a.sub(b).len();
-    };
+    for (wires) |x| out.wire += lengthOf(x);
     return out;
 }
 /// For what length does `b` run along `a` at this distance?
@@ -1667,7 +1712,7 @@ fn ripUpOne(r: *Router, net: u16) void {
     n.links = .empty;
     n.vias = .empty;
     n.gaps = .empty;
-    n.wire = null;
+    n.wires = &.{};
     n.routed = false;
 }
 
@@ -1678,7 +1723,7 @@ fn restore(r: *Router, net: u16, before: Old) !void {
         const n = &r.nets[m];
         n.links = .fromOwnedSlice(try a.dupe(Link, before.links[i]));
         n.gaps = .fromOwnedSlice(try a.dupe(u32, before.gaps[i]));
-        n.wire = before.wires[i];
+        n.wires = before.wires[i];
         n.tuned = before.tuned[i];
         n.routed = true;
     }
@@ -1710,7 +1755,7 @@ fn clashesOne(r: *Router, net: u16, raise: bool) bool {
         }
     };
     const n = &r.nets[net];
-    if (n.wire) |wire| if (n.unit.len > 0) for (wire.centre) |node| if (r.isTaken(net, r.s.pair_kind[class], node)) {
+    if (n.unit.len > 0) for (n.wires) |wire| for (wire.centre) |node| if (r.isTaken(net, r.s.pair_kind[class], node)) {
         found = true;
         if (raise) r.history[r.s.pair_kind[class]][node] +|= 1;
     };
@@ -1735,7 +1780,7 @@ pub fn strokesOf(r: *Router, net: u16, out: *std.ArrayList(Stroke)) !void {
     const s = r.s;
     out.clearRetainingCapacity();
     if (r.nets[net].tuned) |x| return out.appendSlice(r.gpa, x);
-    if (r.nets[net].wire) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |a, b|
+    for (r.nets[net].wires) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |a, b|
         try out.append(r.gpa, .{ .pts = .{ a, b }, .half = x.width / 2, .layer = x.layer });
     for (r.nets[net].links.items) |link| {
         var i: usize = 0;

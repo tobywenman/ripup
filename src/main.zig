@@ -270,10 +270,10 @@ fn fineRoutes(arena: std.mem.Allocator, space: *const ar.Space, resumed: ?*const
     if (resumed) |r| {
         const strokes = try arena.alloc(?[]const ar.Router.Stroke, board.nets.len);
         const links = try arena.alloc([]const ar.Router.Link, board.nets.len);
-        const wires = try arena.alloc(?ar.pair.Wire, board.nets.len);
+        const wires = try arena.alloc([]const ar.pair.Wire, board.nets.len);
         @memset(strokes, null);
         @memset(links, &.{});
-        @memset(wires, null);
+        @memset(wires, &.{});
         for (nets) |net| {
             const mate = space.mate[net];
             if (r.routes[net].state == .kept and (mate == 0 or r.routes[mate].state == .kept)) strokes[net] = r.routes[net].strokes else try left.append(arena, net);

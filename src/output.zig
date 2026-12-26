@@ -28,7 +28,7 @@ pub fn strip(w: *Writer, source: []const u8, root: sexpr.Node) !usize {
 }
 
 /// Copies the board and adds the routed tracks and vias at the end.
-pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wires: []const ?pair.Wire, tuned: []const ?[]const Router.Stroke) !void {
+pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wires: []const []const pair.Wire, tuned: []const ?[]const Router.Stroke) !void {
     const b = s.board;
     const end = b.root.end - 1;
     var ids: std.Random.DefaultPrng = .init(std.hash.Wyhash.hash(0, b.source));
@@ -41,7 +41,7 @@ pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wi
                 if (x.pts[0].sub(x.pts[1]).len() > 1e-6) try segment(w, x.pts[0], x.pts[1], 2 * x.half, b.layers[layer].name, name, ids.random());
             } else try via(w, b, x.pts[0], 2 * x.half, 2 * x.drill_r, name, ids.random());
         }
-        if (tuned[net] == null) if (wires[net]) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |p, q| {
+        if (tuned[net] == null) for (wires[net]) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |p, q| {
             if (p.sub(q).len() > 1e-6) try segment(w, p, q, x.width, b.layers[x.layer].name, name, ids.random());
         };
         for (net_links) |link| {

@@ -43,9 +43,9 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
     var t: Tuner = .{ .r = r, .a = a };
     const s = r.s;
     if (s.config.pair_skew_mm > 0) for (r.nets) |n| if (n.unit.len == 2) {
-        const run_ends = try r.workers[0].stations(a, n.unit);
+        const legs = try r.workers[0].legs(a, n.unit);
         for (n.unit, 0..) |net, i| {
-            const ends = if (run_ends) |e| [2]usize{ e[0].terms[i], e[1].terms[i] } else t.endsOf(net, "", "") orelse continue;
+            const ends = if (legs.len > 0) [2]usize{ legs[0][0].terms[i], legs[0][1].terms[i] } else t.endsOf(net, "", "") orelse continue;
             try t.trace(net, ends[0], ends[1]);
         }
         for (n.unit) |net| if (!t.paths.contains(net)) try t.unmeasured.append(a, net);
@@ -72,7 +72,22 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
         try t.match(group.items, m.within_mm, m.longer_mm);
     }
     // Pairs come last, as they have to match more closely than groups.
-    if (s.config.pair_skew_mm > 0) for (r.nets) |n| if (n.unit.len == 2) try t.match(n.unit, s.config.pair_skew_mm, null);
+    if (s.config.pair_skew_mm > 0) for (r.nets) |n| if (n.unit.len == 2) {
+        const legs = try r.workers[0].legs(a, n.unit);
+        if (legs.len < 2) {
+            try t.match(n.unit, s.config.pair_skew_mm, null);
+            continue;
+        }
+        // Between chips each stretch has to match, not just the sum.
+        for (legs) |leg| {
+            for (n.unit, 0..) |net, i| {
+                _ = t.paths.remove(net);
+                try t.trace(net, leg[0].terms[i], leg[1].terms[i]);
+                if (!t.paths.contains(net) and std.mem.indexOfScalar(u16, t.unmeasured.items, net) == null) try t.unmeasured.append(a, net);
+            }
+            try t.match(n.unit, s.config.pair_skew_mm, null);
+        }
+    };
     t.report.misses = t.misses.items;
     t.report.unmeasured = t.unmeasured.items;
     return t.report;

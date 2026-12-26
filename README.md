@@ -156,7 +156,9 @@ If connections are still missing at the end, Ripup tries small moves of these pa
 - `pairs` says how the names of a differential pair differ. The default is `_P` and `_N`. Both nets need the same net class,
   which gives the width and gap. A pair runs side by side on one layer; near its pads the two tracks split up and have
   their own vias. If there is no room for that, they are routed one by one. The last lines of the output say how many pairs
-  run side by side. A pair with more than two groups of pads only does so on the longest stretch.
+  run side by side.
+- A pair that visits several chips is split into legs, along the shortest tree between its groups of pads. Each leg runs side by
+  side where there is room, and each gets matched on its own.
 - `classes` keeps tracks from being narrowed further than this from the net's own pads. 0 means nowhere. A low limit can
   leave pads deep under a ball grid unconnected.
 
@@ -172,8 +174,8 @@ If connections are still missing at the end, Ripup tries small moves of these pa
 After routing, shorter tracks get bumps, up to `bump_mm` high, until they match the longest one. Paths don't change
 otherwise, so it only works where there is room. The output lists nets that are still too short, and those it couldn't measure.
 
-- `pair_skew_mm` is how much the two tracks of a pair may differ. This is on by default; 0 turns it off. Pairs with more than
-  two groups of pads are only matched on the stretch that runs side by side.
+- `pair_skew_mm` is how much the two tracks of a pair may differ. This is on by default; 0 turns it off. Pairs that visit
+  several chips are matched leg by leg, and each leg counts in the numbers at the end.
 - `match` lists groups of nets. `from` and `to` are the parts to measure between, needed for nets with more than two pads.
   `longer_mm` makes the whole group longer than its longest net.
 - Lengths run from pad to pad, with vias. Their depth comes from the board's stackup, or from its thickness with evenly spaced

@@ -285,8 +285,8 @@ test "a differential pair runs side by side at its width and gap" {
         try testing.expectEqual(1, result.pairs);
         try testing.expectEqual(1, result.coupled);
         try testing.expect(result.coupled_share > 0.85);
-        const one = result.wires[1].?;
-        const two = result.wires[2].?;
+        const one = result.wires[1][0];
+        const two = result.wires[2][0];
         // Without the short pieces at the ends, which lead onto the grid.
         for (one.pts[1 .. one.pts.len - 2], one.pts[2 .. one.pts.len - 1]) |p, q| {
             var d = std.math.inf(f64);
@@ -789,4 +789,33 @@ test "a pair stays open rather than ending up with very different lengths" {
     try testing.expectEqual(0, result.missing);
     try testing.expectEqual(1, result.apart.len);
     try testing.expect(result.apart[0].by > 15);
+}
+
+test "a pair that visits several chips runs side by side and matches on every leg" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const more =
+        \\(footprint "c" (layer "F.Cu") (at 30 12)
+        \\  (pad "1" smd rect (at 0 0) (size 0.6 0.3) (layers "F.Cu") (net "D_P"))
+        \\  (pad "2" smd rect (at 0 0.8) (size 0.6 0.3) (layers "F.Cu") (net "D_N")))
+    ;
+    const b = try pairBoard(a, .{ "D_P", "D_N" }, more);
+    const config: ar.Config = .{ .pair_skew_mm = 0.05 };
+    var s = try ar.Space.init(a, &b, &config, null);
+    defer s.deinit();
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 2);
+    defer r.deinit();
+    const result = try r.run();
+    try testing.expectEqual(0, result.missing);
+    try testing.expectEqual(2, result.wires[1].len);
+    try testing.expectEqual(2, result.wires[2].len);
+    try testing.expect(result.coupled_share > 0.75);
+    // One comparison per leg.
+    try testing.expectEqual(2, result.lengths.compared);
+    try testing.expectEqual(2, result.lengths.matched);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+    const done = try loadBoard(a, out.written());
+    try expectClearances(.{ .source = done.source, .root = done.root, .rules = b.rules, .layers = done.layers, .nets = b.nets, .items = done.items, .zones = done.zones, .keepouts = done.keepouts, .edges = done.edges });
 }
