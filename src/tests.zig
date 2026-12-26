@@ -864,3 +864,69 @@ test "a pair in a group only gets longer as far as both of its nets can" {
         if (tight) try testing.expect(n < 33) else try testing.expect(@min(p, n) > 35);
     }
 }
+
+test "a net may take another's place, which then is open instead" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One layer, and a gap in the wall that only one track fits through.
+    const after = try loadBoard(a,
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 8 9) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (footprint "b" (layer "F.Cu") (at 22 9) (property "Reference" "J2") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (footprint "c" (layer "F.Cu") (at 8 11) (property "Reference" "J3") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "B")))
+        \\  (footprint "d" (layer "F.Cu") (at 22 11) (property "Reference" "J4") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "B")))
+        \\  (zone (layers "B.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 0 0) (xy 30 0) (xy 30 20) (xy 0 20))))
+        \\  (zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 14 0) (xy 16 0) (xy 16 9.7) (xy 14 9.7))))
+        \\  (zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 14 10.3) (xy 16 10.3) (xy 16 20) (xy 14 20))))
+        \\  (segment (start 8 11) (end 12 10) (width 0.2) (layer "F.Cu") (net "B"))
+        \\  (segment (start 12 10) (end 18 10) (width 0.2) (layer "F.Cu") (net "B"))
+        \\  (segment (start 18 10) (end 22 11) (width 0.2) (layer "F.Cu") (net "B")))
+    );
+    var board = after;
+    board.items = after.items[0..4];
+    const tracks = after.items[4..];
+    const nets = [2]u16{ board.items[0].net, board.items[2].net };
+    const gpa = testing.allocator;
+    const fixed = try a.alloc(bool, board.nets.len);
+    @memset(fixed, false);
+    const yields = try a.alloc(bool, board.nets.len);
+    for ([_]?bool{ null, false, true }) |may| {
+        if (may) |x| @memset(yields, x);
+        var u: ar.Untangle = .{ .gpa = gpa, .a = a, .board = &board, .config = .{}, .shift = .{ .x = 0, .y = 0 }, .fixed = fixed, .stop = null, .seed = 0, .yields = if (may != null) yields else null };
+        const done = try u.solve(nets[0], tracks, 1);
+        try testing.expectEqual(may orelse false, done != null);
+        if (done) |x| {
+            try testing.expectEqual(0, try ar.Untangle.openEnds(gpa, &board, nets[0], x));
+            try testing.expectEqual(1, try ar.Untangle.openEnds(gpa, &board, nets[1], x));
+            try testing.expectEqual(nets[1], u.opened.items[0].net);
+            try testing.expectEqual(1, u.opened.items[0].more);
+        }
+    }
+}
+
+test "a track with a loose end still joins what meets it before that" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try loadBoard(a,
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 5 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (footprint "b" (layer "F.Cu") (at 15 15) (property "Reference" "J2") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (segment (start 5 10) (end 20 10) (width 0.3) (layer "F.Cu") (net "A"))
+        \\  (segment (start 15 10) (end 15 15) (width 0.3) (layer "F.Cu") (net "A")))
+    );
+    var board = before;
+    board.items = before.items[0..2];
+    const config: ar.Config = .{};
+    var s = try ar.Space.init(a, &board, &config, null);
+    defer s.deinit();
+    const from: ar.Resume = try .find(a, &s, &before);
+    const route = from.routes[board.items[0].net];
+    try testing.expectEqual(ar.Resume.State.kept, route.state);
+    try testing.expectEqual(2, route.strokes.len);
+    // Without the part that leads nowhere.
+    for (route.strokes) |x| for (x.pts) |p| try testing.expect(p.x < 15.01);
+}

@@ -217,8 +217,13 @@ fn connect(arena: std.mem.Allocator, s: *const Space, net: u16, strokes: *std.Ar
                 i += 1;
                 continue :next;
             }
-            _ = strokes.orderedRemove(i);
             again = true;
+            // Others may join a track before its loose end.
+            if (x.layer != null) if (upTo(s, net, strokes.items, i, held)) |pts| {
+                strokes.items[i].pts = pts;
+                continue :next;
+            };
+            _ = strokes.orderedRemove(i);
         }
     }
     // Group the pieces of copper that touch.
@@ -235,6 +240,29 @@ fn connect(arena: std.mem.Allocator, s: *const Space, net: u16, strokes: *std.Ar
         } else if (i > 0) try gaps.append(arena, t.nodes[0]);
     }
     return gaps.items;
+}
+/// The part of a track between the places where something joins it. Null if there is just one,
+/// or none.
+fn upTo(s: *const Space, net: u16, strokes: []const Stroke, i: usize, held: [2]bool) ?[2]Point {
+    const x = strokes[i];
+    const d = x.pts[1].sub(x.pts[0]);
+    const len = d.len();
+    if (len < 1e-6) return null;
+    var from: f64 = if (held[0]) 0 else 1;
+    var to: f64 = if (held[1]) 1 else 0;
+    const see = struct {
+        fn f(y: Stroke, way: Point, p: Point, a: *f64, b: *f64) void {
+            if ((Shape{ .pts = &y.pts }).distance(p).d >= y.half) return;
+            const v = p.sub(y.pts[0]);
+            const t = std.math.clamp((v.x * way.x + v.y * way.y) / (way.x * way.x + way.y * way.y), 0, 1);
+            a.* = @min(a.*, t);
+            b.* = @max(b.*, t);
+        }
+    }.f;
+    for (strokes, 0..) |y, j| if (i != j and (y.layer == null or y.layer.? == x.layer.?)) for (y.pts) |p| see(x, d, p, &from, &to);
+    for (s.terminals[net]) |t| for (t.items) |item| if (item.kind != .pad and item.layers.isSet(x.layer.?)) for (item.shapes) |shape| for (shape.pts) |p| see(x, d, p, &from, &to);
+    if ((to - from) * len < 1e-3 or (from * len < 1e-3 and (1 - to) * len < 1e-3)) return null;
+    return .{ .{ .x = x.pts[0].x + from * d.x, .y = x.pts[0].y + from * d.y }, .{ .x = x.pts[0].x + to * d.x, .y = x.pts[0].y + to * d.y } };
 }
 fn join(group: []usize, a: usize, b: usize) void {
     const from = group[a];

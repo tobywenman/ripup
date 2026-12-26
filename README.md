@@ -122,6 +122,10 @@ changes. Several connections are tried side by side, and only a result that keep
 counts. `repair_passes = 0` turns this off. Nets of differential pairs are not taken apart like this. Whole groups of nets are
 routed again for them instead, which is slower and works less often.
 
+If that no longer helps, an open net may take the place of others, as long as no more connections are open than before. Those
+others then get their turn, and often there is a way for them somewhere else. A net that has just taken a place keeps it for a
+while, so that two don't push each other to and fro.
+
 A pair stays open rather than being connected with track lengths that differ by more than `pair_apart_mm` (5 by default, 0 for no
 limit). Finished pairs beyond that, for example from an earlier result, are listed at the end of the output.
 
@@ -140,7 +144,7 @@ If connections are still missing at the end, Ripup tries small moves of these pa
 - A part takes along the tracks and vias that only it uses. Parts whose fixed tracks lead to something else stay.
 - `near` keeps a part close to a pin. Parts are never turned or put on the other side.
 - The output lists the old and new positions, for boards that are made by a script.
-- With a time limit, 70% of it goes to routing (40% with `--resume`), and most of the rest to making room and moving parts.
+- With a time limit, 60% of it goes to routing (20% with `--resume`), and most of the rest to making room and moving parts.
 - Most tries only look at the part of the board around the connection, and reroute only nets that lie within it. Boards with
   copper areas to connect are routed as a whole each time, or get each find checked on the whole board if they are big.
 - With `.progress = true` it says which move closed which connection, and for the others how many tries failed.

@@ -107,10 +107,10 @@ pub fn main(init: std.process.Init) !u8 {
     const all_threads = if (config.threads == 0) cpus else config.threads;
 
     const movable = config.movable.len > 0;
-    const run: Run = .{ .io = io, .arena = arena, .rules = rules, .config = &config, .threads = all_threads, .began = began };
+    const run: Run = .{ .io = io, .arena = arena, .rules = rules, .config = &config, .threads = all_threads, .began = began, .path = args[3] };
     // The rest goes to making room for what is missing and to moving parts, and a twentieth to
     // routing the result.
-    var best = run.route(&board, &space, if (old) |*o| o else null, config.time_limit_s * @as(f64, if (!movable and config.repair_passes == 0) 1 else if (old != null) 0.4 else 0.7)) catch |e| return fail("routing failed: {t}\n", .{e});
+    var best = run.route(&board, &space, if (old) |*o| o else null, config.time_limit_s * @as(f64, if (!movable and config.repair_passes == 0) 1 else if (old != null) 0.2 else 0.6)) catch |e| return fail("routing failed: {t}\n", .{e});
     var moves: []const ar.Placer.Moved = &.{};
     var final_source: []const u8 = source;
     if (best.missing > 0 and (movable or config.repair_passes > 0)) {
@@ -171,6 +171,8 @@ const Run = struct {
     config: *const ar.Config,
     threads: usize,
     began: Io.Timestamp,
+    /// The result goes here.
+    path: []const u8,
 
     /// Routes a board. `board` and `space` change if some nets need a finer grid.
     fn route(r: Run, board: *ar.Board, space: *ar.Space, old: ?*const ar.Board, seconds: f64) !ar.Router.Result {
@@ -207,6 +209,8 @@ const Run = struct {
         const total = r.config.time_limit_s;
         var out: Io.Writer.Allocating = .init(r.arena);
         try ar.output.write(&out.writer, space, best.links, best.wires, best.tuned);
+        // What there is so far, in case a later step runs out of memory.
+        try Io.Dir.cwd().writeFile(r.io, .{ .sub_path = r.path, .data = out.written() });
         const found = try ar.Placer.run(std.heap.smp_allocator, r.arena, r.rules, r.config, space.shift, .{
             .source = source,
             .routed = out.written(),
@@ -216,6 +220,7 @@ const Run = struct {
         }, r.threads, stopAt(r.io, r.began, total * 0.95));
         std.debug.print("making room: {d} tries, {d} parts moved, {d} connections missing instead of {d}\n", .{ found.tries, found.moves.len, found.state.missing, best.missing });
         if (found.state.missing >= best.missing) return null;
+        try Io.Dir.cwd().writeFile(r.io, .{ .sub_path = r.path, .data = found.state.routed });
         const old = try ar.Board.load(r.arena, found.state.routed, r.rules);
         const new_space = try r.arena.create(ar.Space);
         const kept_board = try r.arena.create(ar.Board);

@@ -17,6 +17,8 @@ const margin_mm = 4;
 /// Between the edge of a box and where tracks are cut off, for the new ones to join the old.
 const rim_mm = 0.5;
 const most_boxes = 40;
+/// For going through other nets. A low one finds short ways, a high one ways through few nets.
+const prices = [_]f32{ 3, 12, 6, 24, 1.5 };
 const most_nets = 60;
 
 gpa: std.mem.Allocator,
@@ -35,22 +37,61 @@ tracks: std.ArrayList(Item) = .empty,
 /// Where a box couldn't be solved, for the next way to stay clear of.
 bad: std.ArrayList(Point) = .empty,
 boxes_done: usize = 0,
+/// Per net: may lose its place to the net, if there is no room for both. None if null.
+yields: ?[]const bool = null,
+/// The nets that did.
+opened: std.ArrayList(Opened) = .empty,
 
-/// Returns all new tracks if the net has fewer open ends than before and no other has more.
+pub const Opened = struct { net: u16, at: Point, more: usize = 0 };
+/// More than this is seldom made up for.
+const most_opened = 3;
+
+/// Returns all new tracks if the net has fewer open ends than before, and no other has more.
+/// With `yields`, others may have more, but not in all.
 pub fn solve(u: *Untangle, net: u16, tracks: []const Item, tries: usize) !?[]const Item {
     const before = try openEnds(u.gpa, u.board, net, tracks);
-    const prices = [_]f32{ 3, 12, 6, 24, 1.5 };
     for (0..tries) |i| {
         u.tracks.clearRetainingCapacity();
         try u.tracks.appendSlice(u.a, tracks);
         u.boxes_done = 0;
+        u.opened.clearRetainingCapacity();
         if (!try u.wayThrough(net, prices[(u.seed + i) % prices.len])) return null;
         const settled = try u.settle(net);
         try u.trim();
-        if (settled and try openEnds(u.gpa, u.board, net, u.tracks.items) < before and try u.allFits()) return u.tracks.items;
+        if (settled) {
+            const now = try openEnds(u.gpa, u.board, net, u.tracks.items);
+            var more: usize = 0;
+            for (u.opened.items) |*x| {
+                try u.closeAgain(x.net, tracks, tries);
+                x.more = try openEnds(u.gpa, u.board, x.net, u.tracks.items) -| try openEnds(u.gpa, u.board, x.net, tracks);
+                more += x.more;
+            }
+            if (now < before and now + more <= before and try u.allFits()) return u.tracks.items;
+        }
         if (u.stop) |s| if (s.cleanup()) return null;
     }
     return null;
+}
+
+/// Makes room for a net that just lost its place, if it can be done without opening others.
+fn closeAgain(u: *Untangle, net: u16, before: []const Item, tries: usize) !void {
+    const yields = u.yields;
+    u.yields = null;
+    defer u.yields = yields;
+    const least = try openEnds(u.gpa, u.board, net, before);
+    for (0..tries) |i| {
+        const open = try openEnds(u.gpa, u.board, net, u.tracks.items);
+        if (open <= least) return;
+        const old = try u.a.dupe(Item, u.tracks.items);
+        u.boxes_done = 0;
+        if (try u.wayThrough(net, prices[(u.seed + i) % prices.len]) and try u.settle(net)) {
+            try u.trim();
+            if (try openEnds(u.gpa, u.board, net, u.tracks.items) < open) continue;
+        }
+        u.tracks.clearRetainingCapacity();
+        try u.tracks.appendSlice(u.a, old);
+        if (u.stop) |s| if (s.cleanup()) return;
+    }
 }
 
 /// Shortens or drops what leads nowhere: tracks that were cut off, but joined further back.
@@ -61,7 +102,15 @@ fn trim(u: *Untangle) !void {
         var i: usize = 0;
         next: while (i < u.tracks.items.len) : (i += 1) {
             const x = u.tracks.items[i];
-            if (x.node != null or x.kind != .track) continue;
+            const loose = for (u.opened.items) |o| {
+                if (o.net == x.net) break true;
+            } else false;
+            if (loose and x.kind == .via and !u.isUsed(i)) {
+                again = true;
+                _ = u.tracks.orderedRemove(i);
+                break;
+            }
+            if ((x.node != null and !loose) or x.kind != .track) continue;
             const ends = x.shapes[0].pts;
             const half = x.shapes[0].r;
             const d = ends[1].sub(ends[0]);
@@ -74,7 +123,13 @@ fn trim(u: *Untangle) !void {
             for ([_][]const Item{ u.board.items, u.tracks.items }, 0..) |list, k| for (list, 0..) |y, j| {
                 if (y.net != x.net or (k == 1 and j == i) or !box.meets(y.box()) or x.layers.intersectWith(y.layers).count() == 0) continue;
                 // Leave tracks on pads alone.
-                if (y.kind == .pad and x.joins(y)) continue :next;
+                if (y.kind == .pad and x.joins(y) and !loose) continue :next;
+                if (loose and y.kind == .pad) {
+                    for (y.shapes) |shape| for (ends, &held) |p, *h| {
+                        h.* = h.* or shape.distance(p).d < 1e-5;
+                    };
+                    continue;
+                }
                 for (y.shapes) |shape| {
                     for (ends, &held) |p, *h| h.* = h.* or (geom.Shape{ .pts = shape.pts }).distance(p).d < shape.r - 1e-6;
                     for ([_]Point{ shape.pts[0], shape.pts[shape.pts.len - 1] }) |p| {
@@ -97,8 +152,52 @@ fn trim(u: *Untangle) !void {
             }
             const pts = try u.a.dupe(Point, &.{ .{ .x = ends[0].x + from * d.x, .y = ends[0].y + from * d.y }, .{ .x = ends[0].x + to * d.x, .y = ends[0].y + to * d.y } });
             u.tracks.items[i].shapes = try u.a.dupe(geom.Shape, &.{.{ .pts = pts, .r = half }});
+            u.tracks.items[i].node = null;
         }
     }
+}
+
+/// Does a via join two things?
+fn isUsed(u: *Untangle, i: usize) bool {
+    const x = u.tracks.items[i];
+    var n: usize = 0;
+    for ([_][]const Item{ u.board.items, u.tracks.items }, 0..) |list, k| for (list, 0..) |y, j| {
+        if (y.net == x.net and !(k == 1 and j == i) and x.box().meets(y.box()) and x.joins(y)) n += 1;
+    };
+    return n > 1;
+}
+/// Takes away the tracks of another net that are in the way of this one.
+fn giveWay(u: *Untangle, net: u16, at: Point) !bool {
+    const yields = u.yields orelse return false;
+    const other = u.inTheWay(net) orelse return false;
+    if (u.fixed[other] or !yields[other]) return false;
+    for (u.opened.items) |x| {
+        if (x.net == other) break;
+    } else {
+        if (u.opened.items.len == most_opened) return false;
+        try u.opened.append(u.a, .{ .net = other, .at = at });
+    }
+    var i: usize = 0;
+    next: while (i < u.tracks.items.len) {
+        const y = u.tracks.items[i];
+        if (y.net == other) {
+            const box = y.box().grown(1);
+            for (u.tracks.items) |x| if (x.net == net and x.node == null and box.meets(x.box()) and u.tooClose(x, y)) {
+                _ = u.tracks.orderedRemove(i);
+                continue :next;
+            };
+        }
+        i += 1;
+    }
+    return true;
+}
+/// The net that `clash` finds.
+fn inTheWay(u: *Untangle, net: u16) ?u16 {
+    for (u.tracks.items) |x| if (x.net == net and x.node == null) {
+        const box = x.box().grown(1);
+        for (u.tracks.items) |y| if (y.net != net and box.meets(y.box()) and u.tooClose(x, y)) return y.net;
+    };
+    return null;
 }
 
 /// Pieces of a net with pads, less one.
@@ -194,6 +293,7 @@ fn settle(u: *Untangle, net: u16) !bool {
             if (try u.redo(at, half)) break true;
         } else false;
         if (!ok) {
+            if (try u.giveWay(net, at)) continue;
             try u.bad.append(u.a, at);
             return false;
         }
