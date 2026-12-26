@@ -62,6 +62,7 @@ Exit codes: 0 all connected, 1 error, 2 some connections missing.
 | `src/Space.zig` | Grid: which net may put copper where, exact clearances, pours with thermal spokes |
 | `src/Router.zig` | A* search and negotiated congestion (PathFinder), then clean-up passes |
 | `src/Mover.zig`, `src/Placer.zig` | Moves small parts to make room |
+| `src/Explain.zig` | Says what closes in an open connection |
 | `src/Resume.zig` | Checks which tracks of an earlier result still fit |
 | `src/Nearby.zig` | Exact distances between tracks that are not on the grid |
 | `src/Tuner.zig` | Makes tracks longer to match lengths |
@@ -96,6 +97,21 @@ that ran out of time.
   `ripup strip edited.kicad_pcb changed.kicad_pcb`, then resume from `edited.kicad_pcb`. Locked tracks stay.
 - Links between the islands of a copper pour are made anew.
 - `repair_passes` is how often it goes over the missing connections without success before it gives up.
+
+### Why a connection is still open
+
+At the end of a run, each open connection comes with what closes it in. To ask again for an earlier result:
+
+```sh
+ripup explain board.kicad_pcb out.kicad_pcb settings.zon
+```
+
+`board.kicad_pcb` is the file that was routed, and `out.kicad_pcb` the result. If parts were moved, use a board with the new places.
+
+- "By parts and fixed copper alone" means that there is no way even for this net on its own: change the placement or the rules.
+- "By other nets' new tracks" means that these took the last way. Many parts close to the pads can still be the reason.
+- "There is a way" means that resuming may close it, unless that would cut up a copper area.
+- It looks up to 10 mm round the net. Nets with a copper area are listed without an explanation.
 
 ### Moving parts
 

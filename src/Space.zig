@@ -84,6 +84,10 @@ stubs: std.AutoHashMapUnmanaged(u32, Point),
 /// With `only`, all other nets are left as they are, and the grid covers just the part of
 /// the board around those nets.
 pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config, only: ?[]const u16) !Space {
+    return build(arena, board, config, only, null, try bestShift(arena, board, config, only), false);
+}
+/// How far to move the grid so that the most pads can be reached.
+pub fn bestShift(arena: std.mem.Allocator, board: *const Board, config: *const Config, only: ?[]const u16) !Point {
     const shifts = try gridShifts(arena, board.items, config.grid_mm);
     var best: struct { shift: Point, trapped: usize } = .{ .shift = shifts[0], .trapped = std.math.maxInt(usize) };
     if (shifts.len > 1) for (shifts) |shift| {
@@ -94,7 +98,7 @@ pub fn init(arena: std.mem.Allocator, board: *const Board, config: *const Config
         const trapped = try s.countTrapped(temp.allocator());
         if (trapped < best.trapped) best = .{ .shift = shift, .trapped = trapped };
     };
-    return build(arena, board, config, only, null, best.shift, false);
+    return best.shift;
 }
 
 /// With a shift that is known to suit the board.

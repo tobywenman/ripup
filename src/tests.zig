@@ -663,3 +663,29 @@ test "places for parts keep to the rules" {
     const m: ar.Mover = try .init(a, &b, &config);
     for (try m.placesFor(0, zero)) |by| try testing.expect(by.y < 0.9);
 }
+
+test "says what closes in an open connection" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config: ar.Config = .{ .layers = one_side };
+    // R1 plugs the only gap.
+    const source = try pluggedBoard(a, "", "");
+    const board = try loadBoard(a, source);
+    const zero: ar.geom.Point = .{ .x = 0, .y = 0 };
+    const plugged = try ar.Explain.find(testing.allocator, a, &board, board.items, &config, zero);
+    try testing.expectEqual(1, plugged.len);
+    try testing.expectEqual(.fixed, plugged[0].cause);
+    try testing.expect(for (plugged[0].neighbours) |n| {
+        if (std.mem.eql(u8, n.name, "R1")) break n.fixed;
+    } else false);
+
+    // The same place, but closed by a new track, or by nothing.
+    var bare: std.ArrayList(ar.Board.Item) = .empty;
+    for (board.items) |x| if (!std.mem.eql(u8, x.part, "R1") and x.kind != .via and (x.kind == .pad or x.net == ar.Board.no_net)) try bare.append(a, x);
+    var b = board;
+    b.items = bare.items;
+    const free = try ar.Explain.find(testing.allocator, a, &b, b.items, &config, zero);
+    try testing.expectEqual(1, free.len);
+    try testing.expectEqual(.none, free[0].cause);
+}

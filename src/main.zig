@@ -7,10 +7,12 @@ const usage =
     \\  ripup info  <board.kicad_pcb>
     \\  ripup strip <board.kicad_pcb> <out.kicad_pcb>
     \\  ripup route <board.kicad_pcb> <out.kicad_pcb> [settings.zon] [--resume <old_out.kicad_pcb>]
+    \\  ripup explain <board.kicad_pcb> <out.kicad_pcb> [settings.zon]
     \\
     \\strip removes tracks and vias, except locked ones.
     \\route keeps the tracks that are already there and adds the missing ones.
     \\--resume starts from the tracks of an earlier result. The board may have changed since.
+    \\explain says what is in the way of the connections that an earlier result left open.
     \\The net classes are read from the .kicad_pro file next to the board.
     \\Refill the zones afterwards: kicad-cli pcb drc --refill-zones --save-board <out>
     \\
@@ -35,7 +37,7 @@ pub fn main(init: std.process.Init) !u8 {
     } else null;
     const args = list.items;
     if (args.len < 3) return fail(usage, .{});
-    const command = std.meta.stringToEnum(enum { info, strip, route }, args[1]) orelse return fail(usage, .{});
+    const command = std.meta.stringToEnum(enum { info, strip, route, explain }, args[1]) orelse return fail(usage, .{});
     if (args.len > 5 or (resume_path != null and command != .route)) return fail(usage, .{});
     if (command != .info and args.len < 4) return fail(usage, .{});
     const path = args[2];
@@ -73,6 +75,14 @@ pub fn main(init: std.process.Init) !u8 {
         old = ar.Board.load(arena, text, rules) catch |e| return fail("cannot use {s}: {t}\n", .{ p, e });
     }
 
+    if (command == .explain) {
+        const text = readFile(io, arena, args[3]) catch |e| return fail("cannot read {s}: {t}\n", .{ args[3], e });
+        const shift = try ar.Space.bestShift(arena, &board, &config, null);
+        const opens = explain(arena, source, text, rules, &config, shift) catch |e| return if (e == error.OtherBoard) 1 else fail("cannot explain {s}: {t}\n", .{ args[3], e });
+        std.debug.print("{d} connections missing\n", .{opens});
+        return if (opens == 0) 0 else 2;
+    }
+
     const began = Io.Clock.awake.now(io);
     var space = ar.Space.init(arena, &board, &config, null) catch |e| return fail("cannot set up the grid: {t}\n", .{e});
     var connections: usize = 0;
@@ -101,10 +111,12 @@ pub fn main(init: std.process.Init) !u8 {
     // Moving parts gets a quarter of the time, and routing the result a twentieth.
     var best = run.route(&board, &space, if (old) |*o| o else null, config.time_limit_s * @as(f64, if (movable) 0.7 else 1)) catch |e| return fail("routing failed: {t}\n", .{e});
     var moves: []const ar.Placer.Moved = &.{};
+    var final_source: []const u8 = source;
     if (movable and best.missing > 0) {
         if (try run.moveParts(source, &board, &space, best)) |after| {
             best = after.best;
             moves = after.moves;
+            final_source = after.source;
         }
     }
 
@@ -120,11 +132,29 @@ pub fn main(init: std.process.Init) !u8 {
     if (best.lengths.compared > 0) std.debug.print("{d} of {d} nets and pairs to match have the right length\n", .{ best.lengths.matched, best.lengths.compared });
     for (best.lengths.unmeasured) |net| std.debug.print("  length not compared: {s}\n", .{board.nets[net].name});
     for (best.lengths.misses) |m| std.debug.print("  no room to lengthen: {s} is {d:.2} mm short\n", .{ board.nets[m.net].name, m.short_by });
-    for (best.gaps, board.nets) |gaps, net| for (gaps) |node| {
+    for (best.gaps, board.nets, 0..) |gaps, net, i| for (gaps) |node| {
+        // The others are explained below.
+        for (space.pours) |x| {
+            if (x.net == i) break;
+        } else continue;
         const p = space.point(node);
         std.debug.print("  not connected: {s} at {d:.2}, {d:.2} on {s}\n", .{ net.name, p.x, p.y, board.layers[node / space.area].name });
     };
+    if (best.missing > 0) _ = try explain(arena, final_source, out.written(), rules, &config, space.shift);
     return if (best.missing == 0) 0 else 2;
+}
+
+/// Prints what is in the way of each open connection, and returns how many there are.
+fn explain(arena: std.mem.Allocator, source: []const u8, routed: []const u8, rules: ar.Rules, config: *const ar.Config, shift: ar.geom.Point) !usize {
+    const board = try ar.Board.load(arena, source, rules);
+    const after = try ar.Board.load(arena, routed, rules);
+    if (after.items.len < board.items.len or after.nets.len != board.nets.len) {
+        std.debug.print("the two files are not the same board\n", .{});
+        return error.OtherBoard;
+    }
+    const opens = try ar.Explain.find(std.heap.smp_allocator, arena, &board, after.items, config, shift);
+    ar.Explain.print(&board, config, opens);
+    return opens.len;
 }
 
 fn round(v: f64) f64 {
@@ -171,7 +201,7 @@ const Run = struct {
 
     /// Moves parts to close what is missing, and routes the result once more. Returns null,
     /// with everything as it was, if that doesn't help.
-    fn moveParts(r: Run, source: []const u8, board: *ar.Board, space: *ar.Space, best: ar.Router.Result) !?struct { best: ar.Router.Result, moves: []const ar.Placer.Moved } {
+    fn moveParts(r: Run, source: []const u8, board: *ar.Board, space: *ar.Space, best: ar.Router.Result) !?struct { best: ar.Router.Result, moves: []const ar.Placer.Moved, source: []const u8 } {
         const total = r.config.time_limit_s;
         var out: Io.Writer.Allocating = .init(r.arena);
         try ar.output.write(&out.writer, space, best.links, best.wires, best.tuned);
@@ -198,7 +228,7 @@ const Run = struct {
         space.* = new_space.*;
         board.* = kept_board.*;
         space.board = board;
-        return .{ .best = after, .moves = found.moves };
+        return .{ .best = after, .moves = found.moves, .source = found.state.source };
     }
 };
 
