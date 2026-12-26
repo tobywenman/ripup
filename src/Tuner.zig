@@ -126,13 +126,46 @@ const Edge = struct {
 
 /// Finds the way between two of the net's terminals. Nets with a gap on the way are left out.
 fn trace(t: *Tuner, net: u16, from: usize, to: usize) !void {
+    try t.traceWith(net, from, to, false);
+    // Perhaps some tracks are joined off their centre lines.
+    if (!t.paths.contains(net)) try t.traceWith(net, from, to, true);
+}
+
+/// Short tracks from ends that lie inside another track to its centre line.
+fn bridge(t: *Tuner, all: []const Stroke) ![]const Stroke {
+    var out: std.ArrayList(Stroke) = .empty;
+    try out.appendSlice(t.a, all);
+    for (all, 0..) |x, i| {
+        if (x.layer == null) continue;
+        const way = x.pts[1].sub(x.pts[0]);
+        const l2 = way.x * way.x + way.y * way.y;
+        if (l2 < 1e-12) continue;
+        for (all, 0..) |y, j| {
+            if (i == j or (y.layer != null and y.layer.? != x.layer.?)) continue;
+            for (y.pts[0..if (y.layer == null) 1 else 2]) |p| {
+                const d = p.sub(x.pts[0]);
+                const k = std.math.clamp((d.x * way.x + d.y * way.y) / l2, 0, 1);
+                const q: Point = .{ .x = x.pts[0].x + way.x * k, .y = x.pts[0].y + way.y * k };
+                const off = q.sub(p).len();
+                if (off < 1e-5 or off >= x.half - 1e-6) continue;
+                var link = x;
+                link.pts = .{ p, q };
+                if (y.layer != null) link.half = @min(x.half, y.half);
+                try out.append(t.a, link);
+            }
+        }
+    }
+    return out.items;
+}
+
+fn traceWith(t: *Tuner, net: u16, from: usize, to: usize, loose: bool) !void {
     const r = t.r;
     const s = r.s;
     const a = t.a;
     if (r.nets[net].pour != null) return;
     const near = 1e-5;
     try r.strokesOf(net, &r.strokes);
-    const all = r.strokes.items;
+    const all = if (loose) try t.bridge(r.strokes.items) else r.strokes.items;
     // Cut the tracks where others end on them.
     var pieces: std.ArrayList(Stroke) = .empty;
     for (all) |x| {

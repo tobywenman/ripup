@@ -752,13 +752,18 @@ fn addNodes(s: *Space, arena: std.mem.Allocator, nodes: *std.ArrayList(u32), ite
     for (item.shapes) |shape| {
         var it = s.near(shape, s.grid / 1000);
         while (it.next()) |i| {
-            if (!shape.contains(s.point(i))) continue;
+            // A track that starts at the very edge of another isn't joined to it.
+            if (!(geom.Shape{ .pts = shape.pts, .r = if (item.kind == .pad) shape.r else 0.95 * shape.r }).contains(s.point(i))) continue;
             var l = item.layers.iterator(.{});
             while (l.next()) |layer| try nodes.append(arena, @intCast(layer * s.area + i));
         }
     }
     if (nodes.items.len > before) return;
-    const p = item.shapes[0].pts[0];
+    // The grid may be only for a part of the board, so take a point that is on it.
+    const far = s.at(s.w - 1, s.h - 1);
+    const p = for (item.shapes[0].pts) |p| {
+        if (p.x > s.origin.x and p.y > s.origin.y and p.x < far.x and p.y < far.y) break p;
+    } else return;
     const x = clampIndex((p.x - s.origin.x) / s.grid + 0.5, s.w);
     const y = clampIndex((p.y - s.origin.y) / s.grid + 0.5, s.h);
     var l = item.layers.iterator(.{});

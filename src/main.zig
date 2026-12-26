@@ -108,11 +108,12 @@ pub fn main(init: std.process.Init) !u8 {
 
     const movable = config.movable.len > 0;
     const run: Run = .{ .io = io, .arena = arena, .rules = rules, .config = &config, .threads = all_threads, .began = began };
-    // Moving parts gets a quarter of the time, and routing the result a twentieth.
-    var best = run.route(&board, &space, if (old) |*o| o else null, config.time_limit_s * @as(f64, if (movable) 0.7 else 1)) catch |e| return fail("routing failed: {t}\n", .{e});
+    // The rest goes to making room for what is missing and to moving parts, and a twentieth to
+    // routing the result.
+    var best = run.route(&board, &space, if (old) |*o| o else null, config.time_limit_s * @as(f64, if (!movable and config.repair_passes == 0) 1 else if (old != null) 0.4 else 0.7)) catch |e| return fail("routing failed: {t}\n", .{e});
     var moves: []const ar.Placer.Moved = &.{};
     var final_source: []const u8 = source;
-    if (movable and best.missing > 0) {
+    if (best.missing > 0 and (movable or config.repair_passes > 0)) {
         if (try run.moveParts(source, &board, &space, best)) |after| {
             best = after.best;
             moves = after.moves;
@@ -129,6 +130,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (old != null) std.debug.print("{d} of the kept nets had to move\n", .{best.moved});
     for (moves) |m| std.debug.print("  moved {s} from {d}, {d} to {d}, {d}, rotation still {d}\n", .{ m.ref, round(m.from.x), round(m.from.y), round(m.to.x), round(m.to.y), m.angle });
     if (best.pairs > 0) std.debug.print("{d} of {d} differential pairs run side by side, for {d:.0}% of the length of all pairs\n", .{ best.coupled, best.pairs, best.coupled_share * 100 });
+    for (best.apart) |x| std.debug.print("  pair too far apart: {s} and {s} differ by {d:.1} mm of track\n", .{ board.nets[x.net].name, board.nets[x.mate].name, x.by });
     if (best.lengths.compared > 0) std.debug.print("{d} of {d} nets and pairs to match have the right length\n", .{ best.lengths.matched, best.lengths.compared });
     for (best.lengths.unmeasured) |net| std.debug.print("  length not compared: {s}\n", .{board.nets[net].name});
     for (best.lengths.misses) |m| std.debug.print("  no room to lengthen: {s} is {d:.2} mm short\n", .{ board.nets[m.net].name, m.short_by });
@@ -199,7 +201,7 @@ const Run = struct {
         return team.best orelse return team.err orelse error.Unknown;
     }
 
-    /// Moves parts to close what is missing, and routes the result once more. Returns null,
+    /// Makes room and moves parts to close what is missing, and routes the result once more. Returns null,
     /// with everything as it was, if that doesn't help.
     fn moveParts(r: Run, source: []const u8, board: *ar.Board, space: *ar.Space, best: ar.Router.Result) !?struct { best: ar.Router.Result, moves: []const ar.Placer.Moved, source: []const u8 } {
         const total = r.config.time_limit_s;
@@ -212,7 +214,7 @@ const Run = struct {
             .gaps = try ar.Placer.gapsOf(r.arena, space, best),
             .mates = space.mate,
         }, r.threads, stopAt(r.io, r.began, total * 0.95));
-        std.debug.print("moving parts: {d} tries, {d} parts moved, {d} connections missing instead of {d}\n", .{ found.tries, found.moves.len, found.state.missing, best.missing });
+        std.debug.print("making room: {d} tries, {d} parts moved, {d} connections missing instead of {d}\n", .{ found.tries, found.moves.len, found.state.missing, best.missing });
         if (found.state.missing >= best.missing) return null;
         const old = try ar.Board.load(r.arena, found.state.routed, r.rules);
         const new_space = try r.arena.create(ar.Space);

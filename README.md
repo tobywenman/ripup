@@ -61,7 +61,8 @@ Exit codes: 0 all connected, 1 error, 2 some connections missing.
 | `src/Rules.zig` | Net classes and board rules from the `.kicad_pro` |
 | `src/Space.zig` | Grid: which net may put copper where, exact clearances, pours with thermal spokes |
 | `src/Router.zig` | A* search and negotiated congestion (PathFinder), then clean-up passes |
-| `src/Mover.zig`, `src/Placer.zig` | Moves small parts to make room |
+| `src/Untangle.zig` | Makes room for a connection in small boxes |
+| `src/Mover.zig`, `src/Placer.zig` | Closes what is left open, by making room and by moving small parts |
 | `src/Explain.zig` | Says what closes in an open connection |
 | `src/Resume.zig` | Checks which tracks of an earlier result still fit |
 | `src/Nearby.zig` | Exact distances between tracks that are not on the grid |
@@ -113,6 +114,17 @@ ripup explain board.kicad_pcb out.kicad_pcb settings.zon
 - "There is a way" means that resuming may close it, unless that would cut up a copper area.
 - It looks up to 10 mm round the net. Nets with a copper area are listed without an explanation.
 
+### Closing the last connections
+
+If connections are still missing at the end, Ripup makes room for them one at a time. It lets the connection cross other nets'
+tracks, then clears a small box of 3 to 8 mm round each crossing and routes everything inside again. Outside the boxes nothing
+changes. Several connections are tried side by side, and only a result that keeps all rules and leaves fewer connections open
+counts. `repair_passes = 0` turns this off. Nets of differential pairs are not taken apart like this. Whole groups of nets are
+routed again for them instead, which is slower and works less often.
+
+A pair stays open rather than being connected with track lengths that differ by more than `pair_apart_mm` (5 by default, 0 for no
+limit). Finished pairs beyond that, for example from an earlier result, are listed at the end of the output.
+
 ### Moving parts
 
 ```zig
@@ -128,7 +140,7 @@ If connections are still missing at the end, Ripup tries small moves of these pa
 - A part takes along the tracks and vias that only it uses. Parts whose fixed tracks lead to something else stay.
 - `near` keeps a part close to a pin. Parts are never turned or put on the other side.
 - The output lists the old and new positions, for boards that are made by a script.
-- With a time limit, 70% of it goes to routing and up to 25% to moving parts.
+- With a time limit, 70% of it goes to routing (40% with `--resume`), and most of the rest to making room and moving parts.
 - Most tries only look at the part of the board around the connection, and reroute only nets that lie within it. Boards with
   copper areas to connect are routed as a whole each time, or get each find checked on the whole board if they are big.
 - With `.progress = true` it says which move closed which connection, and for the others how many tries failed.

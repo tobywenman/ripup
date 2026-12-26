@@ -13,6 +13,7 @@ pub const Resume = @import("Resume.zig");
 pub const Mover = @import("Mover.zig");
 pub const Placer = @import("Placer.zig");
 pub const Explain = @import("Explain.zig");
+pub const Untangle = @import("Untangle.zig");
 pub const output = @import("output.zig");
 
 test {

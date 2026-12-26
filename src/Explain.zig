@@ -34,6 +34,10 @@ pub const Open = struct {
     end: []const u8 = "",
     gets_mm: f64 = 0,
     neighbours: []const Neighbour = &.{},
+    /// Nets whose new tracks are among them, the most common first.
+    nets: []const u16 = &.{},
+    /// A pad at that end.
+    end_at: Point = .{ .x = 0, .y = 0 },
 };
 
 /// `items` is all copper of the finished board: first that of `board`, which can't change, and
@@ -55,11 +59,12 @@ pub fn find(gpa: std.mem.Allocator, arena: std.mem.Allocator, board: *const Boar
     return out.items;
 }
 
-fn findNet(a: std.mem.Allocator, arena: std.mem.Allocator, board: *const Board, items: []const Item, config: *const Config, shift: Point, net: u16, mine: []const usize, out: *std.ArrayList(Open)) !void {
+/// `mine` are the numbers of the net's items.
+pub fn findNet(a: std.mem.Allocator, arena: std.mem.Allocator, board: *const Board, items: []const Item, config: *const Config, shift: Point, net: u16, mine: []const usize, out: *std.ArrayList(Open)) !void {
     const group = try a.alloc(usize, mine.len);
     for (group, 0..) |*g, i| g.* = i;
     for (mine, 0..) |i, n| for (mine[0..n], 0..) |j, k| {
-        if (group[n] == group[k] or items[i].layers.intersectWith(items[j].layers).count() == 0 or !items[i].touches(items[j])) continue;
+        if (group[n] == group[k] or items[i].layers.intersectWith(items[j].layers).count() == 0 or !(if (i < board.items.len and j < board.items.len) items[i].touches(items[j]) else items[i].joins(items[j]))) continue;
         const from = group[n];
         for (group) |*g| if (g.* == from) {
             g.* = group[k];
@@ -87,7 +92,7 @@ fn findNet(a: std.mem.Allocator, arena: std.mem.Allocator, board: *const Board, 
         var some: std.ArrayList(Item) = .empty;
         for (items, 0..) |x, i| {
             if (k == 0 and i >= board.items.len and x.net != net) continue;
-            if (!box.meets(x.box())) continue;
+            if (!box.grown(1).meets(x.box())) continue;
             try some.append(a, x);
             if (k == 0 and i < board.items.len) fixed += 1;
         }
@@ -107,7 +112,7 @@ fn findNet(a: std.mem.Allocator, arena: std.mem.Allocator, board: *const Board, 
         const first = for (mine, group) |i, x| {
             if (x == g and items[i].kind == .pad) break items[i];
         } else unreachable;
-        var open: Open = .{ .net = net, .at = first.pos, .layer = first.layers.findFirstSet() orelse 0, .cause = .none };
+        var open: Open = .{ .net = net, .at = first.pos, .layer = first.layers.findFirstSet() orelse 0, .cause = .none, .end_at = first.pos };
         for (&spaces, [_]Cause{ .fixed, .tracks }) |*s, cause| {
             const from = try flood(a, s, net, items, mine, here, there);
             if (from.reached) continue;
@@ -119,6 +124,10 @@ fn findNet(a: std.mem.Allocator, arena: std.mem.Allocator, board: *const Board, 
             open.end = try nameEnd(arena, items, mine, if (near) here else there);
             open.gets_mm = side.far;
             open.neighbours = try neighbours(a, arena, s, net, items, mine, if (near) here else there, side.places, fixed);
+            open.nets = try netsAt(a, arena, s, net, side.places, fixed);
+            for (mine, if (near) here else there) |i, yes| if (yes and items[i].kind == .pad) {
+                open.end_at = items[i].pos;
+            };
             break;
         }
         try out.append(arena, open);
@@ -274,6 +283,31 @@ fn neighbours(a: std.mem.Allocator, arena: std.mem.Allocator, s: *const Space, n
     const out = try arena.dupe(Neighbour, all[0..@min(all.len, most_named)]);
     for (out) |*x| x.name = try arena.dupe(u8, x.name);
     return out;
+}
+fn netsAt(a: std.mem.Allocator, arena: std.mem.Allocator, s: *const Space, net: u16, places: []const Place, fixed: usize) ![]const u16 {
+    const b = s.board;
+    const counts = try a.alloc(usize, b.nets.len);
+    @memset(counts, 0);
+    for (b.items[fixed..]) |x| if (x.net != net) {
+        const box = x.box().grown(1);
+        for (places) |place| {
+            const p = s.point(place.node);
+            if (!x.layers.isSet(place.node / s.area) or p.x < box.x0 or p.x > box.x1 or p.y < box.y0 or p.y > box.y1) continue;
+            const reach = s.reachFrom(s.kinds[place.kind], 0, @max(x.clearance, b.classOf(x.net).clearance), 0) + s.grid * 0.75;
+            for (x.shapes) |shape| if (shape.distance(p).d < reach) {
+                counts[x.net] += 1;
+                break;
+            };
+        }
+    };
+    var out: std.ArrayList(u16) = .empty;
+    for (counts, 0..) |n, i| if (n > 0) try out.append(arena, @intCast(i));
+    std.mem.sort(u16, out.items, @as([]const usize, counts), struct {
+        fn f(c: []const usize, x: u16, y: u16) bool {
+            return c[x] > c[y];
+        }
+    }.f);
+    return out.items;
 }
 fn nameOf(a: std.mem.Allocator, b: *const Board, x: Item, fixed: bool) ![]const u8 {
     const how = if (fixed) "fixed " else "";

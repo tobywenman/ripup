@@ -67,6 +67,13 @@ pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wi
     try w.writeAll(b.source[end..]);
 }
 
+/// Writes one track or via.
+pub fn item(w: *Writer, b: *const Board, x: Board.Item, random: std.Random) !void {
+    const shape = x.shapes[0];
+    const name = b.nets[x.net].name;
+    if (x.hole) |h| return via(w, b, shape.pts[0], 2 * shape.r, 2 * h.shape.r, name, random);
+    try segment(w, shape.pts[0], shape.pts[1], 2 * shape.r, b.layers[x.layers.findFirstSet().?].name, name, random);
+}
 fn via(w: *Writer, b: *const Board, at: Point, size: f64, drill: f64, net: []const u8, random: std.Random) !void {
     try w.print("\t(via\n\t\t(at {d} {d})\n\t\t(size {d})\n\t\t(drill {d})\n\t\t(layers ", .{ mm(at.x), mm(at.y), mm(size), mm(drill) });
     try sexpr.quote(w, b.layers[0].name);

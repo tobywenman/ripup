@@ -50,6 +50,21 @@ pub const Item = struct {
         if (a.hole) |h| b = b.with(h.shape.box());
         return b;
     }
+    /// Joined, as KiCad sees it: an end of a track or via lies on the other piece. It is not
+    /// enough that their edges touch.
+    pub fn joins(a: Item, b: Item) bool {
+        if (a.kind == .pad and b.kind == .pad) return a.touches(b);
+        if (a.layers.intersectWith(b.layers).count() == 0) return false;
+        return a.endsOn(b) or b.endsOn(a);
+    }
+    fn endsOn(a: Item, b: Item) bool {
+        if (a.kind == .pad) return false;
+        for (a.shapes) |x| for ([_]Point{ x.pts[0], x.pts[x.pts.len - 1] }) |p| for (b.shapes) |y| {
+            const d = y.distance(p).d;
+            if (if (b.kind == .pad) d < 1e-5 else (Shape{ .pts = y.pts }).distance(p).d < y.r - 1e-6) return true;
+        };
+        return false;
+    }
     pub fn touches(a: Item, b: Item) bool {
         return a.reaches(b) or b.reaches(a);
     }

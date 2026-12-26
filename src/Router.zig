@@ -4,6 +4,7 @@
 //! the other nets' tracks cut the pour into, so it takes part in every round.
 const std = @import("std");
 const Space = @import("Space.zig");
+const Board = @import("Board.zig");
 const Size = Space.Size;
 const Shape = @import("geom.zig").Shape;
 const geom = @import("geom.zig");
@@ -32,6 +33,7 @@ pub const Link = struct {
         return j;
     }
 };
+pub const Apart = struct { net: u16, mate: u16, by: f64 };
 pub const Result = struct {
     links: []const []const Link,
     /// Per net: its half of a differential pair.
@@ -53,6 +55,8 @@ pub const Result = struct {
     pairs: u32 = 0,
     coupled: u32 = 0,
     coupled_share: f64 = 0,
+    /// Finished pairs with track lengths that differ by more than `pair_apart_mm`.
+    apart: []const Apart = &.{},
     rounds: u32,
 
     pub fn betterThan(a: Result, b: Result) bool {
@@ -153,6 +157,8 @@ clash_cost: f32,
 strict: bool = false,
 /// Search fast rather than for the very best path, and give up long searches for a free one.
 quick: bool = false,
+/// Mend what the negotiation left open.
+repair_after: bool = false,
 show_progress: bool = false,
 /// Earlier tracks to start from.
 resumed: ?*const Resume = null,
@@ -1069,6 +1075,40 @@ fn copyWire(a: std.mem.Allocator, x: Wire) !Wire {
     return out;
 }
 
+/// Makes the places round a piece of copper dearer, as if other nets were there.
+pub fn crowd(r: *Router, x: Board.Item, times: u8) void {
+    const s = r.s;
+    const clearance = s.board.classOf(x.net).clearance;
+    for (s.kinds, r.users) |kind, users| for (x.shapes) |shape| {
+        var it = s.near(.{ .pts = shape.pts }, s.reachFrom(kind, shape.r, clearance, if (x.hole) |h| h.shape.r else 0));
+        while (it.next()) |xy| {
+            if (kind.what == .via) {
+                users[xy] +|= times;
+                continue;
+            }
+            var l = x.layers.intersectWith(kind.layers).iterator(.{});
+            while (l.next()) |layer| users[layer * s.area + xy] +|= times;
+        }
+    };
+}
+/// Routes one net and keeps its tracks.
+pub fn routeOne(r: *Router, net: u16) !void {
+    try r.workers[0].route(net);
+}
+/// Goes back to the tracks a net has in a result.
+pub fn show(r: *Router, from: Result, net: u16) !void {
+    const n = &r.nets[net];
+    n.links = .fromOwnedSlice(try copyLinks(r.arena, from.links[net]));
+    n.wire = from.wires[net];
+    n.tuned = from.tuned[net];
+}
+/// The grid points where the net's paths start and end.
+pub fn endsOf(r: *Router, net: u16) ![]const u32 {
+    var out: std.ArrayList(u32) = .empty;
+    for (r.nets[net].links.items) |link| try out.appendSlice(r.arena, &.{ link.nodes[0], link.nodes[link.nodes.len - 1] });
+    return out.items;
+}
+
 /// The tracks that a net would get with no other net's new tracks around.
 pub fn wayOf(r: *Router, a: std.mem.Allocator, net: u16) ![]const Stroke {
     try r.workers[0].route(net);
@@ -1116,7 +1156,7 @@ pub fn run(r: *Router) !Result {
                 const was = r.old(net);
                 r.ripUp(net);
                 try r.workers[0].routeUnit(net);
-                if (r.missingIn(net) > was.missing) try r.restore(net, was) else try r.occupy(net);
+                if (r.missingIn(net) > was.missing or r.tooFarApart(net, was.apart)) try r.restore(net, was) else try r.occupy(net);
             }
             try r.reroute(pours.items, false, 1, null);
             try r.tidy();
@@ -1172,6 +1212,13 @@ pub fn run(r: *Router) !Result {
         if (now.betterThan(best)) best = now;
         if (!now.betterThan(last)) break;
         last = now;
+    }
+    if (best.missing > 0 and r.repair_after) {
+        const was_quick = r.quick;
+        try r.repair(order.items, pours.items);
+        r.quick = was_quick;
+        const now = try r.result(round);
+        if (now.missing < best.missing) best = now;
     }
     return r.finish(best, pours.items);
 }
@@ -1245,9 +1292,28 @@ const Old = struct {
     tuned: [2]?[]const Stroke = @splat(null),
     missing: usize = 0,
     cost: f64 = 0,
+    /// See `apartOf`.
+    apart: f64 = 0,
 };
+/// By how much the track lengths of a finished pair differ. 0 for anything else.
+fn apartOf(r: *Router, net: u16) f64 {
+    const unit = r.nets[net].unit;
+    if (unit.len != 2 or r.missingIn(net) > 0) return 0;
+    var length: [2]f64 = undefined;
+    for (unit, &length) |m, *l| {
+        const n = r.nets[m];
+        l.* = r.netCost(m, n.links.items, n.wire, n.tuned).length;
+    }
+    return @abs(length[0] - length[1]);
+}
+/// A pair that isn't usable like this, and wasn't as bad before.
+fn tooFarApart(r: *Router, net: u16, before: f64) bool {
+    const limit = r.s.config.pair_apart_mm;
+    const now = r.apartOf(net);
+    return limit > 0 and now > limit and now > before + 0.1;
+}
 fn old(r: *Router, net: u16) Old {
-    var out: Old = .{};
+    var out: Old = .{ .apart = r.apartOf(net) };
     for (r.nets[net].unit, 0..) |m, i| {
         const n = r.nets[m];
         out.links[i] = n.links.items;
@@ -1397,7 +1463,10 @@ fn makeRoom(r: *Router, first: u16, pours: []const u16, effort: Effort) !bool {
         before += x.missing;
         now += r.missingIn(net);
     }
-    if (done and now < before) return true;
+    const apart = for (olds.keys(), olds.values()) |net, x| {
+        if (r.tooFarApart(net, x.apart)) break true;
+    } else false;
+    if (done and now < before and !apart) return true;
     for (olds.keys()) |net| r.ripUp(net);
     for (olds.keys(), olds.values()) |net, x| try r.restore(net, x);
     return false;
@@ -1472,6 +1541,10 @@ fn result(r: *Router, rounds: u32) !Result {
         out.vias += c.vias;
         out.length_mm += c.length;
     }
+    var far: std.ArrayList(Apart) = .empty;
+    for (r.nets, 0..) |n, i| if (n.active and r.tooFarApart(@intCast(i), 0))
+        try far.append(r.arena, .{ .net = n.unit[0], .mate = n.unit[1], .by = r.apartOf(@intCast(i)) });
+    out.apart = far.items;
     if (in_pairs > 0) out.coupled_share = side_by_side / in_pairs;
     return out;
 }

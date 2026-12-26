@@ -1,5 +1,5 @@
-//! Tries small moves of parts to close the connections that a finished run left open. Each
-//! try keeps all tracks that still fit, and counts only if fewer connections are missing.
+//! Closes connections that a finished run left open: by making room for them, and by small
+//! moves of parts. A try counts only if fewer connections are missing after it.
 const std = @import("std");
 const Board = @import("Board.zig");
 const Config = @import("Config.zig");
@@ -8,6 +8,8 @@ const Resume = @import("Resume.zig");
 const Router = @import("Router.zig");
 const Rules = @import("Rules.zig");
 const Space = @import("Space.zig");
+const Explain = @import("Explain.zig");
+const Untangle = @import("Untangle.zig");
 const output = @import("output.zig");
 const geom = @import("geom.zig");
 const Point = geom.Point;
@@ -46,6 +48,12 @@ state: State,
 total: []Point,
 tries: usize = 0,
 show_progress: bool,
+seed: u64 = 1,
+/// Nets that room was made for, but another one came first.
+again: std.ArrayList(Again) = .empty,
+/// Rounds of routing groups again without success.
+idle: u32 = 0,
+passes: u32,
 /// What was tried in a window before.
 tried: std.AutoHashMapUnmanaged(Key, void) = .empty,
 
@@ -77,11 +85,13 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, rules: Rules, confi
         .threads = threads,
         .state = start,
         .show_progress = config.progress,
+        .passes = config.repair_passes,
         .total = try arena.alloc(Point, first.footprints.len),
     };
     @memset(p.total, .{ .x = 0, .y = 0 });
     defer p.tried.deinit(gpa);
-    // In windows first, as that is far quicker.
+    defer p.again.deinit(gpa);
+    // Making room first, then moves in windows, as that is far quicker.
     while (p.state.missing > 0) if (!try p.stepWindow() and !try p.step()) break;
     var moves: std.ArrayList(Moved) = .empty;
     for (p.total, first.footprints) |by, f| if (by.len() > 1e-6) try moves.append(arena, .{ .ref = f.ref, .from = f.pos, .to = f.pos.add(by), .angle = f.angle });
@@ -199,7 +209,7 @@ fn step(p: *Placer) !bool {
         var best: ?*Trial = null;
         for (batch) |*t| {
             if (t.failed) return error.OutOfMemory;
-            if (t.state) |s| if (s.missing < p.state.missing and (best == null or s.missing < best.?.state.?.missing)) {
+            if (t.state) |s| if (s.missing < p.state.missing and (best == null or s.missing < best.?.state.?.missing) and !try p.splitsPair(t.arena.allocator(), s)) {
                 best = t;
             };
         }
@@ -320,7 +330,38 @@ const Local = struct {
     }
 
     fn costOf(l: Local, x: Look) Cost {
-        return if (x.part == null) .no_move else if (l.nodesIn(x.window) > small_window) .big else .small;
+        return if (x.again != null) .again else if (x.part == null) .no_move else if (l.nodesIn(x.window) > small_window) .big else .small;
+    }
+
+    /// The net, those that close it in, and then those with tracks nearest to that end.
+    fn group(l: Local, a: std.mem.Allocator, net: u16, open: Explain.Open, most: usize) ![]const u16 {
+        var out: std.ArrayList(u16) = .empty;
+        var window = l.boxes[net];
+        const Near = struct { net: u16, d: f64 };
+        const near = try a.alloc(Near, l.board.nets.len);
+        for (near, 0..) |*x, i| x.* = .{ .net = @intCast(i), .d = std.math.inf(f64) };
+        for (l.before.items) |x| for (x.shapes) |shape| {
+            near[x.net].d = @min(near[x.net].d, shape.distance(open.end_at).d);
+        };
+        for (open.nets, 0..) |n, i| near[n].d = -1 / @as(f64, @floatFromInt(i + 1));
+        near[net].d = -2;
+        std.mem.sort(Near, near, {}, struct {
+            fn f(_: void, x: Near, y: Near) bool {
+                return x.d < y.d;
+            }
+        }.f);
+        for (near) |x| {
+            if (out.items.len >= most or x.d > 5) break;
+            if (l.fixed[x.net] or std.mem.indexOfScalar(u16, out.items, x.net) != null) continue;
+            const larger = window.with(l.boxes[x.net]);
+            // Leave out nets that go a long way.
+            if (x.net != net and l.nodesIn(larger.grown(margin_mm)) > @max(3e6, 1.2 * l.nodesIn(l.boxes[net].grown(margin_mm)))) continue;
+            window = larger;
+            try out.append(a, x.net);
+            const mate = l.p.state.mates[x.net];
+            if (mate != 0) try out.append(a, mate);
+        }
+        return out.items;
     }
 
     /// The way the net would take past everything but the parts that may move.
@@ -333,7 +374,7 @@ const Local = struct {
         @memset(gone, false);
         l.m.without(open, gone);
         var items: std.ArrayList(Board.Item) = .empty;
-        for (l.board.items, gone) |x, g| if (!g and window.meets(x.box())) try items.append(a, x);
+        for (l.board.items, gone) |x, g| if (!g and window.grown(1).meets(x.box())) try items.append(a, x);
         var board = l.board.*;
         board.items = items.items;
         var s: Space = try .initWindow(a, &board, &l.p.config, &.{net}, window, l.p.shift);
@@ -351,6 +392,9 @@ const Look = struct {
     part: ?usize,
     by: Point = .{ .x = 0, .y = 0 },
     window: geom.Box,
+    /// Take these nets out and route them together from scratch.
+    again: ?[]const u16 = null,
+    seed: u64 = 0,
     arena: std.heap.ArenaAllocator,
     outcome: @This().Outcome = .waiting,
     state: ?State = null,
@@ -393,22 +437,24 @@ fn stepWindow(p: *Placer) !bool {
     const a = temp.allocator();
     const board = try Board.load(a, p.state.source, p.rules);
     const m: Mover = try .init(a, &board, &p.config);
-    if (m.parts.len == 0) return false;
     var before = try Board.load(a, p.state.routed, p.rules);
+    const all = before.items;
     before.items = before.items[board.items.len..];
     const l: Local = try .init(a, p, &board, &before, &m);
-    // Then what a window finds has to be checked on the whole board, which on a small one
-    // takes as long as a try there.
-    var box: geom.Box = .{};
-    for (board.edges) |e| box = box.with(e.box());
-    if (l.anyPour() and l.nodesIn(box) < big_board) return false;
-
     var cases: std.ArrayList(Case) = .empty;
     for (p.state.gaps) |gap| {
         for (cases.items) |c| {
             if (c.gap.net == gap.net or c.gap.net == p.state.mates[gap.net]) break;
         } else if (!l.pour[gap.net]) try cases.append(a, .{ .gap = gap });
     }
+    if (try p.stepUntangle(a, &l, cases.items)) return true;
+    // Then what a window finds has to be checked on the whole board, which on a small one
+    // takes as long as a try there.
+    var box: geom.Box = .{};
+    for (board.edges) |e| box = box.with(e.box());
+    if (l.anyPour() and l.nodesIn(box) < big_board) return false;
+    if (try p.stepAgain(a, &l, all, cases.items)) return true;
+    if (m.parts.len == 0) return false;
     for (cases.items) |*c| c.looks = try p.looksFor(a, &l, c.gap.net);
     // Quick ones first: moves with a small window, then the others, then rerouting without a move.
     // Each net gets some tries in turn, so that a hopeless one doesn't use up the time.
@@ -430,7 +476,173 @@ fn stepWindow(p: *Placer) !bool {
     }
     return false;
 }
-const Cost = enum { small, big, no_move };
+const Cost = enum { again, small, big, no_move };
+const Again = struct { net: u16, seed: u64 };
+/// Makes room for one net at a time, in small boxes. Several nets are tried side by side.
+const Knot = struct {
+    net: u16,
+    seed: u64,
+    arena: std.heap.ArenaAllocator,
+    done: bool = false,
+    tracks: ?[]const Board.Item = null,
+};
+const Knots = struct {
+    p: *Placer,
+    l: *const Local,
+    fixed: []const bool,
+    all: []Knot,
+    count: std.atomic.Value(usize) = .init(0),
+    next: std.atomic.Value(usize) = .init(0),
+    found: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn work(k: *Knots) void {
+        while (!k.found.load(.monotonic) and !k.p.stopped()) {
+            const i = k.next.fetchAdd(1, .monotonic);
+            if (i >= k.all.len) return;
+            k.one(&k.all[i]) catch {
+                k.failed.store(true, .monotonic);
+                return;
+            };
+            _ = k.count.fetchAdd(1, .monotonic);
+            if (k.all[i].tracks != null) k.found.store(true, .monotonic);
+        }
+    }
+    fn one(k: *Knots, x: *Knot) !void {
+        var u: Untangle = .{ .gpa = k.p.gpa, .a = x.arena.allocator(), .board = k.l.board, .config = k.p.config, .shift = k.p.shift, .fixed = k.fixed, .stop = k.p.stop, .seed = x.seed };
+        x.tracks = try u.solve(x.net, k.l.before.items, 2);
+        x.done = true;
+    }
+};
+fn stepUntangle(p: *Placer, a: std.mem.Allocator, l: *const Local, cases: []const Case) !bool {
+    const fixed = try a.dupe(bool, l.fixed);
+    for (fixed, p.state.mates) |*f, mate| f.* = f.* or mate != 0;
+    // Leave time for moving parts, if any may.
+    const rounds = if (l.m.parts.len > 0) @min(2, p.passes) else 2 * p.passes;
+    var idle: u32 = 0;
+    while (idle < rounds and !p.stopped()) : (idle += 1) {
+        var all: std.ArrayList(Knot) = .empty;
+        for (cases) |c| if (!fixed[c.gap.net]) {
+            try all.append(a, .{ .net = c.gap.net, .seed = p.seed, .arena = .init(p.gpa) });
+            p.seed += 1;
+        };
+        if (all.items.len == 0) return false;
+        // Not always the same ones first.
+        std.mem.rotate(Knot, all.items, p.seed % all.items.len);
+        for (p.again.items) |old| if (try Untangle.openEnds(p.gpa, l.board, old.net, l.before.items) > 0)
+            try all.insert(a, 0, .{ .net = old.net, .seed = old.seed, .arena = .init(p.gpa) });
+        p.again.clearRetainingCapacity();
+        defer for (all.items) |*x| x.arena.deinit();
+        var k: Knots = .{ .p = p, .l = l, .fixed = fixed, .all = all.items };
+        var threads: [16]?std.Thread = @splat(null);
+        for (threads[1..@max(1, @min(p.threads, threads.len))]) |*t| t.* = std.Thread.spawn(.{}, Knots.work, .{&k}) catch null;
+        k.work();
+        for (threads) |t| if (t) |x| x.join();
+        p.tries += k.count.load(.monotonic);
+        if (k.failed.load(.monotonic)) return error.OutOfMemory;
+        var taken = false;
+        for (all.items) |x| if (x.tracks) |tracks| {
+            if (taken) try p.again.append(p.gpa, .{ .net = x.net, .seed = x.seed }) else taken = try p.take(a, l, x.net, tracks);
+        };
+        if (taken) return true;
+    }
+    return false;
+}
+/// Makes these tracks the new state.
+fn take(p: *Placer, a: std.mem.Allocator, l: *const Local, net: u16, tracks: []const Board.Item) !bool {
+    const source = p.state.source;
+    const end = std.mem.lastIndexOfScalar(u8, source, ')').?;
+    var out: std.Io.Writer.Allocating = .init(a);
+    var ids: std.Random.DefaultPrng = .init(p.seed);
+    try out.writer.writeAll(std.mem.trimEnd(u8, source[0..end], " \t\r\n"));
+    try out.writer.writeByte('\n');
+    for (tracks) |x| {
+        if (x.node) |n| try out.writer.print("\t{s}\n", .{l.before.source[n.start..n.end]}) else try output.item(&out.writer, l.board, x, ids.random());
+    }
+    try out.writer.writeAll(source[end..]);
+    var gaps: std.ArrayList(Gap) = .empty;
+    for (p.state.gaps, 0..) |g, i| {
+        var before: usize = 0;
+        for (p.state.gaps[0..i]) |o| before += @intFromBool(o.net == g.net);
+        if (before < try Untangle.openEnds(p.gpa, l.board, g.net, tracks)) try gaps.append(a, g);
+    }
+    var s: State = .{ .source = source, .routed = out.written(), .missing = gaps.items.len, .gaps = gaps.items, .mates = p.state.mates };
+    if (l.anyPour()) s = try p.whole(a, s.source, s.routed, &.{});
+    if (s.missing >= p.state.missing or try p.splitsPair(a, s)) return false;
+    if (p.show_progress) std.debug.print("  {s} closed by making room: {d} connections missing\n", .{ l.board.nets[net].name, s.missing });
+    p.state = .{ .source = p.state.source, .routed = try p.arena.dupe(u8, s.routed), .missing = s.missing, .gaps = try p.arena.dupe(Gap, s.gaps), .mates = p.state.mates };
+    return true;
+}
+/// Works out for one net what to route again.
+const Study = struct {
+    arena: std.heap.ArenaAllocator,
+    opens: []const Explain.Open = &.{},
+
+    fn work(all: []Study, next: *std.atomic.Value(usize), p: *Placer, l: *const Local, items: []const Board.Item, cases: []const Case) void {
+        while (true) {
+            const i = next.fetchAdd(1, .monotonic);
+            if (i >= all.len) return;
+            all[i].find(p, l, items, cases[i].gap.net) catch {};
+        }
+    }
+    fn find(x: *Study, p: *Placer, l: *const Local, items: []const Board.Item, net: u16) !void {
+        const a = x.arena.allocator();
+        var mine: std.ArrayList(usize) = .empty;
+        for (items, 0..) |y, i| if (y.net == net) try mine.append(a, i);
+        var out: std.ArrayList(Explain.Open) = .empty;
+        try Explain.findNet(a, a, l.board, items, &p.config, p.shift, net, mine.items, &out);
+        x.opens = out.items;
+    }
+};
+/// Takes out the nets that close in an open connection, and routes them all together.
+fn stepAgain(p: *Placer, a: std.mem.Allocator, l: *const Local, items: []const Board.Item, cases: []const Case) !bool {
+    const studies = try a.alloc(Study, cases.len);
+    for (studies) |*x| x.* = .{ .arena = .init(p.gpa) };
+    defer for (studies) |x| x.arena.deinit();
+    var next: std.atomic.Value(usize) = .init(0);
+    var threads: [4]?std.Thread = @splat(null);
+    for (&threads) |*t| t.* = std.Thread.spawn(.{}, Study.work, .{ studies, &next, p, l, items, cases }) catch null;
+    Study.work(studies, &next, p, l, items, cases);
+    for (threads) |t| if (t) |x| x.join();
+
+    while (p.idle < p.passes) {
+        for ([_]usize{ 6, 12, 24 }) |size| {
+            var looks: std.ArrayList(*Look) = .empty;
+            for (studies, cases) |x, c| for (x.opens) |o| {
+                // The others had their turn in small boxes.
+                if (p.state.mates[c.gap.net] == 0) continue;
+                const nets = try l.group(a, c.gap.net, o, size);
+                var window: geom.Box = .{};
+                for (nets) |n| window = window.with(l.boxes[n]);
+                const look_one = try a.create(Look);
+                look_one.* = .{ .net = c.gap.net, .part = null, .window = window.grown(margin_mm), .again = nets, .seed = p.seed, .arena = .init(p.gpa) };
+                p.seed += 1;
+                try looks.append(a, look_one);
+            };
+            std.mem.sort(*Look, looks.items, l.*, struct {
+                fn f(k: Local, x: *Look, y: *Look) bool {
+                    return k.nodesIn(x.window) < k.nodesIn(y.window);
+                }
+            }.f);
+            var from: usize = 0;
+            while (from < looks.items.len) {
+                if (p.stopped()) return false;
+                // Those of about the same size together.
+                var to = from + 1;
+                while (to < looks.items.len and l.nodesIn(looks.items[to].window) < @max(1e6, 2 * l.nodesIn(looks.items[from].window))) to += 1;
+                if (try p.lookAt(l, looks.items[from..to])) {
+                    p.idle = 0;
+                    return true;
+                }
+                from = to;
+            }
+            if (looks.items.len == 0) return false;
+            if (p.show_progress) std.debug.print("  routed {d} groups of up to {d} nets again: no gain\n", .{ looks.items.len, size });
+        }
+        p.idle += 1;
+    }
+    return false;
+}
 /// In grid points.
 const small_window = 1e6;
 const big_board = 8e6;
@@ -489,22 +701,49 @@ fn lookAt(p: *Placer, l: *const Local, looks: []const *Look) !bool {
     }
     for (looks) |x| if (x.outcome != .waiting) {
         p.tries += 1;
-        try p.tried.put(p.gpa, p.keyOf(l, x.net, x.part, x.by), {});
+        if (x.again == null) try p.tried.put(p.gpa, p.keyOf(l, x.net, x.part, x.by), {});
     };
     return false;
 }
 /// Makes the outcome of a try the new state, unless it does harm elsewhere.
+/// Whether a result leaves the two tracks of a finished pair too far apart in length, if it
+/// wasn't as bad before.
+fn splitsPair(p: *Placer, a: std.mem.Allocator, s: State) !bool {
+    const limit = p.config.pair_apart_mm;
+    if (limit == 0) return false;
+    const now = try p.lengths(a, s);
+    const before = try p.lengths(a, p.state);
+    for (s.mates, 0..) |mate, i| if (mate > i) {
+        const apart = @abs(now[i] - now[mate]);
+        // Not a number if one of the two is still open.
+        if (!(apart > limit)) continue;
+        if (!(apart <= @abs(before[i] - before[mate]) + 0.1)) return true;
+    };
+    return false;
+}
+/// Per net: the length of its tracks, or not a number if it is still open.
+fn lengths(p: *Placer, a: std.mem.Allocator, s: State) ![]const f64 {
+    const board = try Board.load(a, s.routed, p.rules);
+    const out = try a.alloc(f64, board.nets.len);
+    @memset(out, 0);
+    for (board.items) |x| if (x.kind == .track) for (x.shapes) |shape| for (shape.pts[0 .. shape.pts.len - 1], shape.pts[1..]) |q, w| {
+        out[x.net] += q.sub(w).len();
+    };
+    for (s.gaps) |g| out[g.net] = std.math.nan(f64);
+    return out;
+}
 fn accept(p: *Placer, l: *const Local, x: *Look) !bool {
     var s = x.state.?;
     if (l.anyPour()) {
         s = try p.whole(x.arena.allocator(), s.source, s.routed, &.{});
         if (s.missing >= p.state.missing) return false;
     }
+    if (try p.splitsPair(x.arena.allocator(), s)) return false;
     if (p.show_progress) {
         const name = l.board.nets[x.net].name;
         if (x.part) |k| {
             std.debug.print("  moving {s} by {d:.2}, {d:.2} closes {s}: {d} connections missing\n", .{ l.board.footprints[l.m.parts[k].footprint].ref, x.by.x + 0.0, x.by.y + 0.0, name, s.missing });
-        } else std.debug.print("  {s} closed without a move: {d} connections missing\n", .{ name, s.missing });
+        } else std.debug.print("  {s} closed by routing {d} nets again: {d} connections missing\n", .{ name, if (x.again) |n| n.len else 0, s.missing });
     }
     p.state = .{ .source = try p.arena.dupe(u8, s.source), .routed = try p.arena.dupe(u8, s.routed), .missing = s.missing, .gaps = try p.arena.dupe(Gap, s.gaps), .mates = p.state.mates };
     if (x.part) |k| {
@@ -531,7 +770,7 @@ fn report(l: *const Local, c: Case, cost: Cost) void {
 fn look(p: *Placer, l: *const Local, x: *Look) !void {
     const net = x.net;
     const a = x.arena.allocator();
-    const nets = try l.netsIn(a, x.window);
+    const nets = x.again orelse try l.netsIn(a, x.window);
     const inside = try a.alloc(bool, l.board.nets.len);
     @memset(inside, false);
     for (nets) |n| inside[n] = true;
@@ -540,7 +779,7 @@ fn look(p: *Placer, l: *const Local, x: *Look) !void {
     var stay: std.ArrayList(Board.Item) = .empty;
     var change: std.ArrayList(Board.Item) = .empty;
     for (l.before.items) |i| {
-        if (inside[i.net]) try change.append(a, i) else if (x.window.meets(i.box())) try stay.append(a, i);
+        if (inside[i.net]) try change.append(a, i) else if (x.window.grown(1).meets(i.box())) try stay.append(a, i);
     }
     const move: ?Mover.Move = if (x.part) |k| .{ .part = k, .by = x.by } else null;
     if (move) |v| if (!l.m.clearOf(v, stay.items)) {
@@ -548,7 +787,7 @@ fn look(p: *Placer, l: *const Local, x: *Look) !void {
         return;
     };
     var items: std.ArrayList(Board.Item) = .empty;
-    for (if (move) |v| try l.m.itemsAfter(a, v) else l.board.items) |i| if (x.window.meets(i.box())) try items.append(a, i);
+    for (if (move) |v| try l.m.itemsAfter(a, v) else l.board.items) |i| if (x.window.grown(1).meets(i.box())) try items.append(a, i);
     try items.appendSlice(a, stay.items);
     var board = l.board.*;
     board.items = items.items;
@@ -558,12 +797,21 @@ fn look(p: *Placer, l: *const Local, x: *Look) !void {
     var config = p.config;
     // Without a move there is just one try, so take more time.
     if (x.part == null) config.repair_passes = 3;
+    if (x.again != null) {
+        config.max_rounds = 25;
+        config.cleanup_passes = 1;
+        config.batch = 1;
+        config.repair_passes = 1;
+    }
     var s: Space = try .initWindow(a, &board, &config, nets, x.window, p.shift);
     defer s.deinit();
     const from: Resume = try .find(a, &s, &before);
-    const r: *Router = try .init(p.gpa, a, &s, 0, 1);
+    const r: *Router = try .init(p.gpa, a, &s, x.seed, 1);
     defer r.deinit();
-    r.resumed = &from;
+    if (x.again == null) r.resumed = &from else {
+        r.quick = true;
+        r.repair_after = true;
+    }
     r.stop = p.stop;
     var others: std.ArrayList(u16) = .empty;
     var missing: usize = 0;

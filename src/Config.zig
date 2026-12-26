@@ -76,6 +76,9 @@ pair_split_cost: f32 = 3,
 /// How much the lengths of a pair's two tracks may differ. The shorter one gets small bumps
 /// to make up for more. 0 leaves pairs as they are.
 pair_skew_mm: f64 = 0.1,
+/// When closing the last connections: rather leave a pair open than connect it with total track
+/// lengths that differ by more than this. Finished pairs beyond it are listed. 0 for no limit.
+pair_apart_mm: f64 = 5,
 /// Groups of nets to make equally long.
 match: []const Match = &.{},
 /// Greatest height of the bumps that make tracks longer.
@@ -94,7 +97,8 @@ history_cost: f32 = 0.3,
 /// Most clean-up passes after everything is connected. They stop once one doesn't help.
 cleanup_passes: u32 = 6,
 /// When connections are still missing, room is made for them one at a time by rerouting the nets
-/// in their way. Stop after this many passes over them without success.
+/// in their way, first whole nets and then just in small boxes where they are in the way. Stop
+/// after this many passes over them without success. 0 turns this off.
 repair_passes: u32 = 3,
 /// Parts to move if connections are still missing at the end. None unless listed.
 movable: []const Movable = &.{},
@@ -117,7 +121,7 @@ pub fn parse(arena: std.mem.Allocator, source: [:0]const u8, diag: *std.zon.pars
 }
 
 pub fn check(c: Config) !void {
-    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.bump_mm > 0 and c.batch >= 1;
+    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.pair_apart_mm >= 0 and c.bump_mm > 0 and c.batch >= 1;
     if (!positive or c.attempts == 0 or c.max_rounds == 0) return error.BadConfig;
     for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
     for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;

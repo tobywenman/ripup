@@ -689,3 +689,104 @@ test "says what closes in an open connection" {
     try testing.expectEqual(1, free.len);
     try testing.expectEqual(.none, free[0].cause);
 }
+
+test "makes room for a connection by rerouting others in small boxes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 5 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (footprint "b" (layer "F.Cu") (at 25 10) (property "Reference" "J2") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (footprint "c" (layer "F.Cu") (at 15 3) (property "Reference" "J3") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "B")))
+        \\  (footprint "d" (layer "F.Cu") (at 15 17) (property "Reference" "J4") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "B")))
+        \\  (segment (start 15 3) (end 15.03 10) (width 0.2) (layer "F.Cu") (net "B"))
+        \\  (segment (start 15.03 10) (end 15 17) (width 0.2) (layer "F.Cu") (net "B")))
+    ;
+    const after = try loadBoard(a, source);
+    var board = after;
+    board.items = after.items[0..4];
+    const tracks = after.items[4..];
+    const nets = [2]u16{ board.items[0].net, board.items[2].net };
+    const gpa = testing.allocator;
+    try testing.expectEqual(1, try ar.Untangle.openEnds(gpa, &board, nets[0], tracks));
+    const fixed = try a.alloc(bool, board.nets.len);
+    @memset(fixed, false);
+    // Straight through is cheaper than two vias.
+    var u: ar.Untangle = .{ .gpa = gpa, .a = a, .board = &board, .config = .{}, .shift = .{ .x = 0, .y = 0 }, .fixed = fixed, .stop = null, .seed = 0 };
+    const done = (try u.solve(nets[0], tracks, 1)).?;
+    try testing.expect(u.boxes_done > 0);
+    for (nets) |net| try testing.expectEqual(0, try ar.Untangle.openEnds(gpa, &board, net, done));
+    // The ends of the old track stay.
+    for (done) |x| {
+        if (x.net == nets[1] and x.box().y0 < 3) break;
+    } else return error.TestUnexpectedResult;
+    // Nobody may move, so there is no way through.
+    @memset(fixed, true);
+    fixed[nets[0]] = false;
+    const one: ar.Config = .{ .layers = &.{.{ .name = "B.Cu", .route = false }} };
+    var v: ar.Untangle = .{ .gpa = gpa, .a = a, .board = &board, .config = one, .shift = .{ .x = 0, .y = 0 }, .fixed = fixed, .stop = null, .seed = 0 };
+    const stuck = try v.solve(nets[0], tracks, 1);
+    if (stuck) |x| for (nets) |net| try testing.expectEqual(0, try ar.Untangle.openEnds(gpa, &board, net, x));
+}
+
+test "tracks are joined if an end lies on the other, not if their edges touch" {
+    var layers: ar.Board.LayerSet = .empty;
+    layers.set(0);
+    var shapes: [3][1]ar.geom.Shape = undefined;
+    var items: [3]ar.Board.Item = undefined;
+    const lines = [3][2]ar.geom.Point{
+        .{ .{ .x = 0, .y = 0 }, .{ .x = 5, .y = 0 } },
+        .{ .{ .x = 2, .y = 0.03 }, .{ .x = 2, .y = 4 } },
+        .{ .{ .x = 3, .y = 0.08 }, .{ .x = 3, .y = 4 } },
+    };
+    for (&items, &shapes, &lines) |*item, *shape, *line| {
+        shape.* = .{.{ .pts = line, .r = 0.05 }};
+        item.* = .{ .net = 1, .layers = layers, .kind = .track, .shapes = shape };
+    }
+    try testing.expect(items[0].joins(items[1]));
+    try testing.expect(items[0].touches(items[2]));
+    try testing.expect(!items[0].joins(items[2]));
+}
+
+test "a pair stays open rather than ending up with very different lengths" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = try loadBoard(a,
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 5 10) (property "Reference" "U1")
+        \\    (pad "1" smd rect (at 0 0) (size 0.6 0.3) (layers "F.Cu") (net "D_P"))
+        \\    (pad "2" smd rect (at 0 1) (size 0.6 0.3) (layers "F.Cu") (net "D_N")))
+        \\  (footprint "b" (layer "F.Cu") (at 15 10) (property "Reference" "U2")
+        \\    (pad "1" smd rect (at 0 0) (size 0.6 0.3) (layers "F.Cu") (net "D_P"))
+        \\    (pad "2" smd rect (at 20 1) (size 0.6 0.3) (layers "F.Cu") (net "D_N"))))
+    );
+    // The way of one is 20 mm longer, whatever the router does.
+    for ([_]f64{ 5, 0, 30 }) |limit| {
+        const config: ar.Config = .{ .pair_apart_mm = limit, .pair_skew_mm = 0 };
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        var none = b;
+        none.items = &.{};
+        const from: ar.Resume = try .find(a, &s, &none);
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+        defer r.deinit();
+        r.resumed = &from;
+        const result = try r.run();
+        try testing.expectEqual(limit == 5, result.missing > 0);
+        try testing.expectEqual(0, result.apart.len);
+    }
+    // A new board is routed as well as it can be, and the output says so.
+    const config: ar.Config = .{ .pair_skew_mm = 0 };
+    var s = try ar.Space.init(a, &b, &config, null);
+    defer s.deinit();
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+    defer r.deinit();
+    const result = try r.run();
+    try testing.expectEqual(0, result.missing);
+    try testing.expectEqual(1, result.apart.len);
+    try testing.expect(result.apart[0].by > 15);
+}
