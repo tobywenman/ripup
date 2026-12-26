@@ -819,3 +819,48 @@ test "a pair that visits several chips runs side by side and matches on every le
     const done = try loadBoard(a, out.written());
     try expectClearances(.{ .source = done.source, .root = done.root, .rules = b.rules, .layers = done.layers, .nets = b.nets, .items = done.items, .zones = done.zones, .keepouts = done.keepouts, .edges = done.edges });
 }
+
+test "a pair in a group only gets longer as far as both of its nets can" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The third net is a lot longer. There is no room beside one track of the pair in the first
+    // case, and plenty in the second.
+    for ([_]bool{ true, false }) |tight| {
+        const source = try std.fmt.allocPrint(a,
+            \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            \\  (gr_rect (start 0 0) (end 60 30) (layer "Edge.Cuts"))
+            \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
+            \\    (pad "1" smd rect (at 0 0) (size 0.3 0.15) (layers "F.Cu") (net "D_P"))
+            \\    (pad "2" smd rect (at 0 0.3) (size 0.3 0.15) (layers "F.Cu") (net "D_N"))
+            \\    (pad "3" smd rect (at 0 15) (size 0.6 0.3) (layers "F.Cu") (net "D_X")))
+            \\  (footprint "b" (layer "F.Cu") (at 40 10) (property "Reference" "U2")
+            \\    (pad "1" smd rect (at 0 0) (size 0.3 0.15) (layers "F.Cu") (net "D_P"))
+            \\    (pad "2" smd rect (at 0 0.3) (size 0.3 0.15) (layers "F.Cu") (net "D_N"))
+            \\    (pad "3" smd rect (at 6 15) (size 0.6 0.3) (layers "F.Cu") (net "D_X")))
+            \\  (zone (layers "B.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 0 0) (xy 60 0) (xy 60 30) (xy 0 30))))
+            \\  {s})
+        , .{if (tight)
+            \\(zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 0 5) (xy 60 5) (xy 60 9.8) (xy 0 9.8))))
+        else
+            ""});
+        var rules = try ar.Rules.parse(a, try read(a, "testdata/pmod_hub75/pmod_hub75.kicad_pro"));
+        rules.classes = try a.dupe(ar.Rules.Class, &.{.{ .name = "Default", .track = 0.13, .clearance = 0.1, .via = 0.6, .drill = 0.3, .pair_width = 0.13, .pair_gap = 0.17 }});
+        rules.patterns = &.{};
+        const b = try ar.Board.load(a, source, rules);
+        const config: ar.Config = .{ .match = &.{.{ .nets = &.{"D_*"}, .from = "U1", .to = "U2", .within_mm = 0.5 }} };
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+        defer r.deinit();
+        const result = try r.run();
+        try testing.expectEqual(0, result.missing);
+        var out: std.Io.Writer.Allocating = .init(a);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+        const done = try loadBoard(a, out.written());
+        const p = lengthOf(done, "D_P");
+        const n = lengthOf(done, "D_N");
+        try testing.expect(@abs(p - n) < 0.3);
+        if (tight) try testing.expect(n < 33) else try testing.expect(@min(p, n) > 35);
+    }
+}

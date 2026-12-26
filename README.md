@@ -178,6 +178,7 @@ otherwise, so it only works where there is room. The output lists nets that are 
   several chips are matched leg by leg, and each leg counts in the numbers at the end.
 - `match` lists groups of nets. `from` and `to` are the parts to measure between, needed for nets with more than two pads.
   `longer_mm` makes the whole group longer than its longest net.
+  The two nets of a pair in a group only get longer as far as both can.
 - Lengths run from pad to pad, with vias. Their depth comes from the board's stackup, or from its thickness with evenly spaced
   layers if it has none.
 

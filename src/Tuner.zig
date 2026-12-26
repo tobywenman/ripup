@@ -114,10 +114,15 @@ fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64) !void {
     };
     if (count < 2) return;
     target += longer orelse 0;
+    const alone = nets.len == 2 and longer == null;
     var worst: Report.Miss = .{ .net = 0, .short_by = 0 };
-    for (nets) |net| {
+    for (nets, 0..) |net, i| {
         const p = t.paths.getPtr(net) orelse continue;
-        if (p.changed or target - p.length > within) try t.lengthen(net, p, target - p.length);
+        const mate = t.r.s.mate[net];
+        const both = !alone and t.r.s.config.pair_skew_mm > 0 and mate != 0 and t.paths.contains(mate) and std.mem.indexOfScalar(u16, nets, mate) != null;
+        if (both) {
+            if (std.mem.indexOfScalar(u16, nets[0..i], mate) == null) try t.matchPair(.{ net, mate }, target, within);
+        } else if (p.changed or target - p.length > within) try t.lengthen(net, p, target - p.length);
         const short = target - p.length;
         if (nets.len > 2 or longer != null) {
             t.report.compared += 1;
@@ -127,6 +132,29 @@ fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64) !void {
     if (nets.len > 2 or longer != null) return;
     t.report.compared += 1;
     if (worst.short_by <= within + 1e-6) t.report.matched += 1 else try t.misses.append(t.a, worst);
+}
+
+/// Brings the two nets of a pair closer to the length of their group, but only as far as both
+/// can follow: it matters more that they match each other.
+fn matchPair(t: *Tuner, nets: [2]u16, target: f64, within: f64) !void {
+    const skew = t.r.s.config.pair_skew_mm;
+    var short = nets[0];
+    var long = nets[1];
+    if (t.paths.get(short).?.length > t.paths.get(long).?.length) std.mem.swap(u16, &short, &long);
+    const a = t.paths.getPtr(short).?;
+    const b = t.paths.getPtr(long).?;
+    if (a.changed or b.length - a.length > skew) try t.lengthen(short, a, b.length - a.length);
+    if (b.changed) try t.lengthen(long, b, 0);
+    if (b.length - a.length > skew + 1e-6 or target - b.length <= within) return;
+
+    var before = a.*;
+    before.way = try a.way.clone(t.a);
+    before.rest = try a.rest.clone(t.a);
+    try t.lengthen(short, a, target - a.length);
+    if (a.length > b.length) try t.lengthen(long, b, a.length - b.length);
+    if (a.length - b.length <= skew + 1e-6) return;
+    a.* = before;
+    try t.lengthen(short, a, @max(0, b.length - a.length));
 }
 
 /// A place where tracks end, or a terminal.
