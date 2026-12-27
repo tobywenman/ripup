@@ -954,13 +954,14 @@ test "a net that goes a long way round gets a shorter way" {
     const rules = board.rules;
     const mates = try a.alloc(u16, board.nets.len);
     @memset(mates, 0);
-    for ([_]f64{ 15, 0, 60 }) |detour| {
-        const config: ar.Config = .{ .detour_mm = detour };
+    // In the last case it is this long on purpose.
+    for ([_]f64{ 15, 0, 60, 15 }, 0..) |detour, case| {
+        const config: ar.Config = .{ .detour_mm = detour, .match = if (case < 3) &.{} else &.{.{ .nets = &.{"A"}, .from = "J1", .to = "J2", .length_mm = 50 }} };
         const found = try ar.Placer.run(testing.allocator, a, rules, &config, .{ .x = 0, .y = 0 }, .{ .source = source, .routed = routed, .missing = 0, .gaps = &.{}, .mates = mates }, 1, null, null);
         const length = lengthOf(try loadBoard(a, found.state.routed), "A");
         try testing.expectEqual(0, found.state.missing);
-        try testing.expectEqual(@as(usize, @intFromBool(detour == 15)), found.shortened);
-        if (detour == 15) try testing.expect(length < 12) else try testing.expect(length > 49);
+        try testing.expectEqual(@as(usize, @intFromBool(case == 0)), found.shortened);
+        if (case == 0) try testing.expect(length < 12) else try testing.expect(length > 49);
     }
 }
 

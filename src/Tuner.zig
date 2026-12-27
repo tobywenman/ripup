@@ -154,6 +154,8 @@ fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64, exact: ?f64) !
 
 /// Nets that `fit` takes out in one try.
 const most_at_once = 6;
+/// A millimetre of a pair that isn't side by side is as bad as this much wrong length.
+const split_price = 0.05;
 /// How much worse the lengths may get in a step back, in all.
 const most_worse = 1.5;
 /// A net or a pair that `fit` can route anew. One without a target only has to stay connected.
@@ -165,7 +167,22 @@ const Unit = struct {
     within: f64 = 0,
     length: [2]f64 = @splat(0),
     skew: f64 = 0,
+    /// How much of a pair, per net, doesn't run side by side.
+    split: f64 = 0,
 
+    /// What to bring down: wrong lengths, and as a tie-break pairs that don't stay together.
+    fn cost(x: Unit) f64 {
+        return x.miss() + split_price * x.split;
+    }
+    fn measureSplit(x: *Unit, r: *Router) void {
+        if (x.nets.len < 2) return;
+        x.split = 0;
+        for (x.nets) |net| {
+            const n = r.nets[net];
+            const c = r.netCost(net, n.links.items, n.wires, n.tuned);
+            x.split += @max(0, c.length - c.wire) / 2;
+        }
+    }
     fn miss(x: Unit) f64 {
         if (!x.aimed) return 0;
         var sum: f64 = 0;
@@ -205,6 +222,7 @@ fn unitsToFit(t: *Tuner) ![]Unit {
             } else false) continue :next;
             x.aimed = true;
         }
+        x.measureSplit(r);
         try out.append(t.a, x);
     }
     return out.items;
@@ -220,13 +238,14 @@ fn fit(t: *Tuner) !void {
     const units = try t.unitsToFit();
     var wrong: std.ArrayList(usize) = .empty;
     var total: f64 = 0;
+    var first: f64 = 0;
     var aimed_at: usize = 0;
     for (units) |x| {
-        total += x.miss();
+        total += x.cost();
+        first += x.miss();
         aimed_at += @intFromBool(x.aimed);
     }
-    if (total == 0) return;
-    const first = total;
+    if (first == 0) return;
     const a = t.a;
     // Pairs still need what was measured before.
     const paths = t.paths;
@@ -252,7 +271,7 @@ fn fit(t: *Tuner) !void {
     var best_ways: []Saved = &.{};
     var tries: u32 = 0;
     var idle: usize = 0;
-    while (total > 0 and idle < 20 * aimed_at) : (tries += 1) {
+    while (idle < 20 * aimed_at) : (tries += 1) {
         if (r.stop) |stop| if (stop.fitting()) break;
         if (tries % 50 == 49) try r.tidy();
         idle += 1;
@@ -261,7 +280,8 @@ fn fit(t: *Tuner) !void {
         _ = temp.reset(.retain_capacity);
 
         wrong.clearRetainingCapacity();
-        for (units, 0..) |x, i| if (x.miss() > 0) try wrong.append(a, i);
+        for (units, 0..) |x, i| if (x.miss() > 0 or (x.aimed and x.split > 5)) try wrong.append(a, i);
+        if (wrong.items.len == 0) break;
         var some: [most_at_once]usize = undefined;
         some[0] = wrong.items[random.uintLessThan(usize, wrong.items.len)];
         var olds: [most_at_once]Saved = undefined;
@@ -299,14 +319,14 @@ fn fit(t: *Tuner) !void {
             std.mem.swap(Saved, &olds[left], &olds[k]);
         }
         var before: f64 = 0;
-        for (mine) |i| before += units[i].miss();
+        for (mine) |i| before += units[i].cost();
         const slack = if (random.uintLessThan(u32, 4) == 0) most_worse * random.float(f64) else -1e-3;
         var after: f64 = 0;
         var news: [most_at_once]Unit = undefined;
         const ok = found != null and for (mine, olds[0..count], news[0..count], 0..) |i, o, *new, k| {
             new.* = units[i];
             if (!try t.aimed(w, random, new, o, if (k == 0) plan else null)) break false;
-            after += new.miss();
+            after += new.cost();
             if (after > before + slack) break false;
         } else true;
         if (!ok) {
@@ -330,7 +350,7 @@ fn fit(t: *Tuner) !void {
             }
         }
         total = 0;
-        for (units) |x| total += x.miss();
+        for (units) |x| total += x.cost();
         if (total < least - 1e-3) {
             least = total;
             best_ways = &.{};
@@ -344,7 +364,9 @@ fn fit(t: *Tuner) !void {
         total = least;
     }
     try r.tidy();
-    if (s.config.progress) std.debug.print("  lengths: {d} tries, {d:.1} mm wrong in all instead of {d:.1}\n", .{ tries, total, first });
+    var last: f64 = 0;
+    for (units) |x| last += x.miss();
+    if (s.config.progress) std.debug.print("  lengths: {d} tries, {d:.1} mm wrong in all instead of {d:.1}\n", .{ tries, last, first });
 
     for (units) |x| if (x.aimed) for (x.nets, x.length[0..x.nets.len]) |net, length| {
         const k = for (t.misses.items, 0..) |m, k| {
@@ -506,6 +528,7 @@ fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: *Unit, old: Saved,
         try t.routeBy(w, x.*, null);
         if (r.missingIn(x.nets[0]) > 0 or old.cameApart(r)) return false;
         for (x.nets) |net| try r.occupyOne(net);
+        x.measureSplit(r);
         // It may give way, but not go astray.
         var length: f64 = 0;
         for (x.nets) |net| {
@@ -543,11 +566,12 @@ fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: *Unit, old: Saved,
             if (p.changed or p.length < x.target) try t.lengthen(x.nets[0], p, @max(0, x.target - p.length));
         }
         for (x.nets, x.length[0..x.nets.len]) |net, *l| l.* = t.paths.get(net).?.length;
-        if (best == null or x.miss() < best.?.miss()) {
+        x.measureSplit(r);
+        if (best == null or x.cost() < best.?.cost()) {
             best = x.*;
             kept = try .of(t.a, r, x.nets);
         }
-        if (x.miss() == 0) return true;
+        if (x.miss() == 0 and x.split < 2) return true;
         // Too long even by the shortest way.
         if (how == null and direct_at == 0 and shortest > x.target) return true;
     }

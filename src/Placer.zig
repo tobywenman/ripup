@@ -61,6 +61,8 @@ swaps: u32 = 0,
 safe_until: []u32,
 swaps_done: u32 = 0,
 shortened: usize = 0,
+/// The groups of nets to match. `config` has none, as the last step does that.
+match: []const Config.Match = &.{},
 passes: u32,
 /// What was tried in a window before.
 tried: std.AutoHashMapUnmanaged(Key, void) = .empty,
@@ -94,6 +96,7 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, rules: Rules, confi
         .state = start,
         .show_progress = config.progress,
         .passes = config.repair_passes,
+        .match = config.match,
         .total = try arena.alloc(Point, first.footprints.len),
         .safe_until = try arena.alloc(u32, first.nets.len),
     };
@@ -624,6 +627,26 @@ fn directLength(a: std.mem.Allocator, board: *const Board, net: u16) !f64 {
     }
     return sum;
 }
+/// Was a net made this long on purpose, to match others?
+fn isMeant(p: *const Placer, board: *const Board, tracks: []const Board.Item, net: u16, length: f64) bool {
+    for (p.match) |m| {
+        if (!inGroup(m, board.nets[net].name)) continue;
+        if (m.length_mm) |target| {
+            if (length <= target + p.config.detour_mm) return true;
+            continue;
+        }
+        // One that is a lot longer than all others really is on a detour.
+        for (board.nets, 0..) |other, i| {
+            if (i != net and i != p.state.mates[net] and inGroup(m, other.name) and trackLength(tracks, @intCast(i)) > 0.8 * length) return true;
+        }
+    }
+    return false;
+}
+fn inGroup(m: Config.Match, name: []const u8) bool {
+    return for (m.nets) |glob| {
+        if (Rules.globMatch(glob, name)) break true;
+    } else false;
+}
 /// Routes nets anew that go a long way round. Returns null if there are none.
 fn stepShorten(p: *Placer) !?bool {
     var temp: std.heap.ArenaAllocator = .init(p.gpa);
@@ -647,7 +670,7 @@ fn stepShorten(p: *Placer) !?bool {
     for (has, fixed, 0..) |yes, f, i| if (yes and !f) {
         const length = trackLength(before.items, @intCast(i));
         const direct = try directLength(a, &board, @intCast(i));
-        if (length > direct + p.config.detour_mm and length > 1.5 * direct) try sums.append(a, .{ .net = @intCast(i), .length = length });
+        if (length > direct + p.config.detour_mm and length > 1.5 * direct and !p.isMeant(&board, before.items, @intCast(i), length)) try sums.append(a, .{ .net = @intCast(i), .length = length });
     };
     if (sums.items.len == 0) return null;
     // The longest first.

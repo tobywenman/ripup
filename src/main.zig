@@ -199,6 +199,11 @@ const Run = struct {
             resumed = try .find(arena, space, o);
             const x = resumed.?;
             std.debug.print("earlier result: {d} nets kept, {d} no longer fit, {d} don't reach all their pads, {d} without tracks\n", .{ x.count(.kept), x.count(.dropped), x.count(.unfinished), x.count(.new) });
+            if (config.progress) for (x.routes, board.nets) |x_net, net| switch (x_net.state) {
+                .dropped => std.debug.print("  no longer fits: {s}\n", .{net.name}),
+                .unfinished => std.debug.print("  doesn't reach all its pads: {s}\n", .{net.name}),
+                else => {},
+            };
         }
         if (config.fine_pass) if (try fineRoutes(arena, space, if (resumed) |*x| x else null, r.threads, stopAt(io, began, seconds / 4))) |text| {
             // The fine routes are now part of the board, as if they had always been there.

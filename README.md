@@ -129,7 +129,7 @@ while, so that two don't push each other to and fro.
 Room for a connection is sometimes only found a long way round. So in the end, nets with over `detour_mm` (15 by default, 0 for
 never) more track than the straight lines between their pads are routed anew in the same way, and keep the new tracks if they
 are at least 5 mm shorter. With `--resume`, this can also change nets that were finished before. Pairs and nets with a copper
-area are left alone.
+area are left alone, and so are nets that were made longer to match others.
 
 A pair stays open rather than being connected with track lengths that differ by more than `pair_apart_mm` (5 by default, 0 for no
 limit). Finished pairs beyond that, for example from an earlier result, are listed at the end of the output.
@@ -198,7 +198,7 @@ leg, use one `match` group for each two parts.
 After routing, shorter tracks get bumps, up to `bump_mm` high, until they match the longest one. In the last part of the time
 (`fit_share`, a quarter by default), nets and pairs that still have the wrong length are routed anew: short ones go a longer way
 round, and long ones get the direct way. Others in their way are routed anew too, and may end up to a fifth longer if no length
-was asked for them. A change stays if the lengths are better in all and nothing opens. This leaves out nets with a copper area,
+was asked for them. A change stays if the lengths are better in all and nothing opens. With equal lengths, pairs that run side by side win. This leaves out nets with a copper area,
 nets that are matched on several legs and those in `order`. On crowded boards it needs time, so raise `fit_share` when you
 resume a finished board. The output lists nets that are still too short or too long, and
 those it couldn't measure.
