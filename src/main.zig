@@ -114,6 +114,7 @@ pub fn main(init: std.process.Init) !u8 {
     // The rest goes to making room for what is missing and to moving parts, and a twentieth to
     // routing the result.
     var best = run.route(&board, &space, if (old) |*o| o else null, run.total * @as(f64, if (!movable and config.repair_passes == 0) 1 else if (old != null) 0.2 else 0.6)) catch |e| return fail("routing failed: {t}\n", .{e});
+    run.say("routing", best.missing);
     var moves: []const ar.Placer.Moved = &.{};
     var final_source: []const u8 = source;
     if ((best.missing > 0 and movable) or config.repair_passes > 0) {
@@ -123,6 +124,7 @@ pub fn main(init: std.process.Init) !u8 {
             final_source = after.source;
         }
     }
+    run.say("making room", best.missing);
     if (fit and best.lengths.misses.len > 0) {
         run.total = config.time_limit_s;
         run.fit = true;
@@ -190,6 +192,10 @@ const Run = struct {
     total: f64,
     /// Is this the last step?
     fit: bool = false,
+
+    fn say(r: Run, step: []const u8, missing: usize) void {
+        if (r.config.progress) std.debug.print("after {s}: {d:.0} s, {d} connections missing\n", .{ step, @as(f64, @floatFromInt(r.began.untilNow(r.io, .awake).toMilliseconds())) / 1000, missing });
+    }
 
     /// Routes a board. `board` and `space` change if some nets need a finer grid.
     fn route(r: Run, board: *ar.Board, space: *ar.Space, old: ?*const ar.Board, seconds: f64) !ar.Router.Result {

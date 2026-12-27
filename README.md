@@ -119,8 +119,8 @@ ripup explain board.kicad_pcb out.kicad_pcb settings.zon
 If connections are still missing at the end, Ripup makes room for them one at a time. It lets the connection cross other nets'
 tracks, then clears a small box of 3 to 8 mm round each crossing and routes everything inside again. Outside the boxes nothing
 changes. Several connections are tried side by side, and only a result that keeps all rules and leaves fewer connections open
-counts. `repair_passes = 0` turns this off. Nets of differential pairs are not taken apart like this. Whole groups of nets are
-routed again for them instead, which is slower and works less often.
+counts. `repair_passes = 0` turns this off. Nets of differential pairs are not taken apart like this. After that, whole groups of
+nets are routed again: the open one and those that close it in. That is slower and works less often.
 
 If that no longer helps, an open net may take the place of others, as long as no more connections are open than before. Those
 others then get their turn, and often there is a way for them somewhere else. A net that has just taken a place keeps it for a

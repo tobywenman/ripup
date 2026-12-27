@@ -108,6 +108,8 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, rules: Rules, confi
     // Making room first, then moves in windows, as that is far quicker.
     while (p.state.missing > 0) {
         const missing = p.state.missing;
+        const began = if (p.stop) |s| std.Io.Clock.awake.now(s.io) else null;
+        defer if (p.show_progress) if (began) |t| std.debug.print("  that took {d:.0} s\n", .{@as(f64, @floatFromInt(t.untilNow(p.stop.?.io, .awake).toMilliseconds())) / 1000});
         if (!try p.stepWindow() and (p.swaps > 0 or !try p.step()) and !try p.stepSwap()) break;
         // The slow searches need not start over.
         if (p.state.missing < missing) p.swaps = @min(p.swaps, 1);
@@ -477,6 +479,7 @@ fn stepWindow(p: *Placer) !bool {
         } else if (!l.pour[gap.net]) try cases.append(a, .{ .gap = gap });
     }
     if (try p.stepUntangle(a, &l, cases.items)) return true;
+    if (p.show_progress) std.debug.print("  small boxes: no gain\n", .{});
     // Then what a window finds has to be checked on the whole board, which on a small one
     // takes as long as a try there.
     var box: geom.Box = .{};
@@ -814,8 +817,6 @@ fn stepAgain(p: *Placer, a: std.mem.Allocator, l: *const Local, items: []const B
         for ([_]usize{ 6, 12, 24 }) |size| {
             var looks: std.ArrayList(*Look) = .empty;
             for (studies, cases) |x, c| for (x.opens) |o| {
-                // The others had their turn in small boxes.
-                if (p.state.mates[c.gap.net] == 0) continue;
                 const nets = try l.group(a, c.gap.net, o, size);
                 var window: geom.Box = .{};
                 for (nets) |n| window = window.with(l.boxes[n]);

@@ -1122,6 +1122,48 @@ test "lengths are measured where only the edges of the copper meet" {
     try testing.expectEqual(2, result.lengths.matched);
 }
 
+test "a finished net is routed again with the one that needs its place" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One layer and a wall with two gaps. A goes through the one that B needs, and only one track fits. There is no room
+    // to go round the pads of A at the edge.
+    const before =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 4 0) (end 46 30) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 5 10) (property "Reference" "J1")
+        \\    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A"))
+        \\    (pad "2" smd rect (at 0 10) (size 1 1) (layers "F.Cu") (net "B")))
+        \\  (footprint "b" (layer "F.Cu") (at 45 10) (property "Reference" "J2")
+        \\    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "A"))
+        \\    (pad "2" smd rect (at 0 10) (size 1 1) (layers "F.Cu") (net "B")))
+        \\  (zone (layers "B.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 0 0) (xy 50 0) (xy 50 30) (xy 0 30))))
+        \\  (zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 24 0) (xy 26 0) (xy 26 9.7) (xy 24 9.7))))
+        \\  (zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 24 10.3) (xy 26 10.3) (xy 26 19.7) (xy 24 19.7))))
+        \\  (zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 24 20.3) (xy 26 20.3) (xy 26 30) (xy 24 30))))
+    ;
+    const tracks =
+        \\  (segment (start 5 10) (end 15 20) (width 0.25) (layer "F.Cu") (net "A"))
+        \\  (segment (start 15 20) (end 35 20) (width 0.25) (layer "F.Cu") (net "A"))
+        \\  (segment (start 35 20) (end 45 10) (width 0.25) (layer "F.Cu") (net "A"))
+    ;
+    const source = before ++ ")\n";
+    const board = try loadBoard(a, source);
+    const mates = try a.alloc(u16, board.nets.len);
+    @memset(mates, 0);
+    const net = for (board.nets, 0..) |n, i| {
+        if (std.mem.eql(u8, n.name, "B")) break i;
+    } else unreachable;
+    const out = try ar.Placer.run(testing.allocator, a, board.rules, &.{}, .{ .x = 0, .y = 0 }, .{
+        .source = source,
+        .routed = before ++ tracks ++ ")\n",
+        .missing = 1,
+        .gaps = &.{.{ .net = @intCast(net), .at = .{ .x = 45, .y = 20 } }},
+        .mates = mates,
+    }, 4, null, null);
+    try testing.expectEqual(0, out.state.missing);
+}
+
 test "a walled-in pad doesn't make the router search the whole board" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

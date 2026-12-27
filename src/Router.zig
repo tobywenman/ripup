@@ -127,7 +127,17 @@ const Open = struct {
     }
 };
 const Queue = std.PriorityQueue(Open, void, Open.order);
-const State = struct { cost: f32, seen: u16, from: u8, size: Size = .full };
+/// There is one of these for each grid point and thread, so keep it small.
+const State = struct {
+    cost: f32,
+    seen: u16,
+    from: u8,
+    size: Size = .full,
+
+    comptime {
+        std.debug.assert(@sizeOf(State) == 8);
+    }
+};
 const Label = struct { of: u16, piece: u16 };
 pub const Bounds = struct {
     x0: i32,
@@ -940,8 +950,13 @@ pub const Worker = struct {
             if (steps > most) return error.LongSearch;
             const node = open.node;
             const base = w.at[node].cost;
-            if (open.cost > base) continue; // a cheaper way here was found since
+            // A cheaper way here was found since, or it is done.
+            if (open.cost > base) continue;
             if (w.labelOf(node)) |l| if (l != source) return try w.trace(node);
+            // The estimate is too high then, so cheaper ways to places that are done turn up all the
+            // time. Going on from there again takes forever and gains little. A cost below 0 can't be
+            // improved.
+            if (r.quick) w.at[node].cost = -base;
 
             const layer = node / s.area;
             const xy = node % s.area;
