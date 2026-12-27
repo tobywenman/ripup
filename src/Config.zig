@@ -8,7 +8,15 @@ pub const Layer = struct {
     cost: f32 = 1,
     /// Set false to keep tracks off the layer.
     route: bool = true,
+    /// How long a signal takes for 1 mm of track here. With this given for all layers with tracks,
+    /// nets are matched by time instead of length.
+    ps_per_mm: ?f64 = null,
 };
+
+/// Time from the pad to the chip inside the package. Overrides `die_delay` in the board.
+pub const PadDelay = struct { pad: []const u8, ps: f64 };
+/// How much later than the others of its group a net should arrive.
+pub const Offset = struct { net: []const u8, ps: f64 };
 
 /// What a net class of the project needs beyond its KiCad settings.
 pub const Class = struct {
@@ -34,6 +42,10 @@ pub const Match = struct {
     longer_mm: ?f64 = null,
     /// Aim for this length instead of that of the longest. Nets can only be made longer.
     length_mm: ?f64 = null,
+    /// The same by time, from chip to chip with the packages. Only if `layers` have a `ps_per_mm`.
+    target_ps: ?f64 = null,
+    within_ps: ?f64 = null,
+    offsets: []const Offset = &.{},
 };
 
 /// Nets that go from part to part in a given order, such as the address lines of memory chips.
@@ -87,6 +99,11 @@ pair_split_cost: f32 = 3,
 /// How much the lengths of a pair's two tracks may differ. The shorter one gets small bumps
 /// to make up for more. 0 leaves pairs as they are.
 pair_skew_mm: f64 = 0.1,
+/// The same by time, if nets are matched by that.
+pair_skew_ps: ?f64 = null,
+/// Time for 1 mm of depth in a via. The average of the layers if not given.
+via_ps_per_mm: ?f64 = null,
+pad_delays: []const PadDelay = &.{},
 /// When closing the last connections: rather leave a pair open than connect it with total track
 /// lengths that differ by more than this. Finished pairs beyond it are listed. 0 for no limit.
 pair_apart_mm: f64 = 5,
@@ -140,12 +157,28 @@ pub fn parse(arena: std.mem.Allocator, source: [:0]const u8, diag: *std.zon.pars
     return std.zon.parse.fromSlice(Config, .{ .gpa = arena, .arena = arena, .source = source, .diagnostics = diag });
 }
 
+/// Are nets matched by time instead of length?
+pub fn timed(c: Config) bool {
+    return for (c.layers) |l| {
+        if (l.ps_per_mm != null) break true;
+    } else false;
+}
 pub fn check(c: Config) !void {
     const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.pair_apart_mm >= 0 and c.bump_mm > 0 and c.batch >= 1 and c.detour_mm >= 0 and c.fit_share >= 0 and c.fit_share <= 1;
     if (!positive or c.attempts == 0 or c.max_rounds == 0) return error.BadConfig;
     for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
     for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;
     for (c.match) |m| if (!(m.within_mm >= 0) or (m.from.len == 0) != (m.to.len == 0) or (m.length_mm != null and (m.longer_mm != null or !(m.length_mm.? > 0)))) return error.BadConfig;
+    for (c.layers) |l| if (l.ps_per_mm) |v| if (!(v > 0)) return error.BadConfig;
+    if (c.via_ps_per_mm) |v| if (!(v > 0)) return error.BadConfig;
+    if (c.pair_skew_ps) |v| if (!(v >= 0) or !c.timed()) return error.BadConfig;
+    for (c.pad_delays) |d| if (!(d.ps >= 0)) return error.BadConfig;
+    for (c.match) |m| {
+        const by_time = m.target_ps != null or m.within_ps != null or m.offsets.len > 0;
+        if (if (c.timed()) m.length_mm != null or m.longer_mm != null else by_time) return error.BadConfig;
+        if (m.target_ps) |v| if (!(v > 0)) return error.BadConfig;
+        if (m.within_ps) |v| if (!(v >= 0)) return error.BadConfig;
+    }
     for (c.order) |o| if (o.parts.len < 2 or !(o.stub_mm >= 0)) return error.BadConfig;
     for (c.movable) |m| if (!(m.within_mm >= 0 and m.near_mm > 0)) return error.BadConfig;
     // The A* estimate assumes that no layer is cheaper than 1.

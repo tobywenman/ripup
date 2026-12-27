@@ -1407,7 +1407,7 @@ fn finish(r: *Router, found: Result, pours: []const u16) !Result {
         best.moved += @intFromBool(route.state == .kept and now == null);
     };
     const moved = best.moved;
-    if (r.s.config.match.len > 0 or (r.s.config.pair_skew_mm > 0 and best.pairs > 0)) try r.tune(&best, pours);
+    if (r.s.config.match.len > 0 or ((r.s.config.pair_skew_ps orelse r.s.config.pair_skew_mm) > 0 and best.pairs > 0)) try r.tune(&best, pours);
     best.moved = moved;
     return best;
 }

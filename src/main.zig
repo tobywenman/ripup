@@ -142,7 +142,10 @@ pub fn main(init: std.process.Init) !u8 {
     for (best.apart) |x| std.debug.print("  pair too far apart: {s} and {s} differ by {d:.1} mm of track\n", .{ board.nets[x.net].name, board.nets[x.mate].name, x.by });
     if (best.lengths.compared > 0) std.debug.print("{d} of {d} nets and pairs to match have the right length\n", .{ best.lengths.matched, best.lengths.compared });
     for (best.lengths.unmeasured) |net| std.debug.print("  length not compared: {s}\n", .{board.nets[net].name});
-    for (best.lengths.misses) |m| if (m.short_by > 0) std.debug.print("  no room to lengthen: {s} is {d:.2} mm short\n", .{ board.nets[m.net].name, m.short_by }) else std.debug.print("  too long: {s} by {d:.2} mm\n", .{ board.nets[m.net].name, -m.short_by });
+    const by_time = best.lengths.ps_per_mm > 0;
+    const scale = if (by_time) best.lengths.ps_per_mm else 1;
+    const unit = if (by_time) "ps" else "mm";
+    for (best.lengths.misses) |m| if (m.short_by > 0) std.debug.print("  no room to lengthen: {s} is {d:.2} {s} short\n", .{ board.nets[m.net].name, m.short_by * scale, unit }) else std.debug.print("  too long: {s} by {d:.2} {s}\n", .{ board.nets[m.net].name, -m.short_by * scale, unit });
     for (best.gaps, board.nets, 0..) |gaps, net, i| for (gaps) |node| {
         // The others are explained below.
         for (space.pours) |x| {

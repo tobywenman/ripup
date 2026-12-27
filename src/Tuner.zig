@@ -3,6 +3,7 @@
 //! that still have the wrong length are routed anew.
 const std = @import("std");
 const geom = @import("geom.zig");
+const Config = @import("Config.zig");
 const Rules = @import("Rules.zig");
 const Space = @import("Space.zig");
 const Router = @import("Router.zig");
@@ -17,6 +18,8 @@ pub const Report = struct {
     compared: u32 = 0,
     matched: u32 = 0,
     misses: []const Miss = &.{},
+    /// To get ps from the lengths here. 0 if nets are matched by length.
+    ps_per_mm: f64 = 0,
     /// Nets without a single way between two pads that could be measured: they are not
     /// finished, very short, a pour, or their tracks were there before.
     unmeasured: []const u16 = &.{},
@@ -51,7 +54,9 @@ measured: std.AutoHashMapUnmanaged(u16, [2]usize) = .empty,
 pub fn run(r: *Router, a: std.mem.Allocator) !Report {
     var t: Tuner = .{ .r = r, .a = a };
     const s = r.s;
-    if (s.config.pair_skew_mm > 0) for (r.nets) |n| if (n.unit.len == 2) {
+    t.report.ps_per_mm = s.ps_per_mm;
+    const skew = pairSkew(s);
+    if (skew > 0) for (r.nets) |n| if (n.unit.len == 2) {
         const legs = try r.workers[0].legs(a, n.unit);
         for (n.unit, 0..) |net, i| {
             const ends = if (legs.len > 0) [2]usize{ legs[0][0].terms[i], legs[0][1].terms[i] } else t.endsOf(net, "", "") orelse continue;
@@ -80,18 +85,23 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
             }
             try group.append(a, net);
         }
-        try t.match(group.items, m.within_mm, m.longer_mm, m.length_mm);
+        try t.match(group.items, .{
+            .within = if (m.within_ps) |ps| ps / s.ps_per_mm else m.within_mm,
+            .longer = m.longer_mm,
+            .exact = if (m.target_ps) |ps| ps / s.ps_per_mm else m.length_mm,
+            .offsets = m.offsets,
+        });
     }
     try t.fit();
     // Pairs come last, as they have to match more closely than groups.
-    if (s.config.pair_skew_mm > 0) for (r.nets) |n| if (n.unit.len == 2) {
+    if (skew > 0) for (r.nets) |n| if (n.unit.len == 2) {
         const legs = try r.workers[0].legs(a, n.unit);
         if (legs.len < 2) {
             for (n.unit) |net| if (t.changed.contains(net)) if (t.measured.get(net)) |ends| {
                 _ = t.paths.remove(net);
                 try t.trace(net, ends[0], ends[1]);
             };
-            try t.match(n.unit, s.config.pair_skew_mm, null, null);
+            try t.match(n.unit, .{ .within = skew });
             continue;
         }
         // Between chips each stretch has to match, not just the sum.
@@ -101,7 +111,7 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
                 try t.trace(net, leg[0].terms[i], leg[1].terms[i]);
                 if (!t.paths.contains(net) and std.mem.indexOfScalar(u16, t.unmeasured.items, net) == null) try t.unmeasured.append(a, net);
             }
-            try t.match(n.unit, s.config.pair_skew_mm, null, null);
+            try t.match(n.unit, .{ .within = skew });
         }
     };
     t.report.misses = t.misses.items;
@@ -109,6 +119,26 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
     return t.report;
 }
 
+fn pairSkew(s: *const Space) f64 {
+    return if (s.config.pair_skew_ps) |ps| ps / s.ps_per_mm else s.config.pair_skew_mm;
+}
+fn offsetOf(t: *Tuner, goal: Goal, net: u16) f64 {
+    return for (goal.offsets) |o| {
+        if (std.mem.eql(u8, o.net, t.r.s.board.nets[net].name)) break o.ps / t.r.s.ps_per_mm;
+    } else 0;
+}
+/// What the way inside the package adds at this end. If pads are joined, that of the longest.
+fn dieOf(t: *Tuner, term: *const Space.Terminal) f64 {
+    const s = t.r.s;
+    var most: f64 = 0;
+    for (term.items) |x| if (x.kind == .pad) {
+        const ps = for (s.config.pad_delays) |d| {
+            if (x.isPad(d.pad)) break d.ps;
+        } else x.die_ps;
+        most = @max(most, if (s.ps_per_mm > 0) ps / s.ps_per_mm else x.die_mm);
+    };
+    return most;
+}
 /// The pads to measure between: those of two parts, or the only two there are.
 fn endsOf(t: *Tuner, net: u16, from: []const u8, to: []const u8) ?[2]usize {
     const terms = t.r.s.terminals[net];
@@ -121,11 +151,15 @@ fn endsOf(t: *Tuner, net: u16, from: []const u8, to: []const u8) ?[2]usize {
 }
 
 /// Gives all nets the length of the longest, or `exact`, or as much of it as there is room for.
-fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64, exact: ?f64) !void {
+const Goal = struct { within: f64, longer: ?f64 = null, exact: ?f64 = null, offsets: []const Config.Offset = &.{} };
+fn match(t: *Tuner, nets: []const u16, goal: Goal) !void {
+    const within = goal.within;
+    const longer = goal.longer;
+    const exact = goal.exact;
     var target: f64 = 0;
     var count: usize = 0;
     for (nets) |net| if (t.paths.get(net)) |p| {
-        target = @max(target, p.length);
+        target = @max(target, p.length - t.offsetOf(goal, net));
         count += 1;
     };
     if (count < @as(usize, if (exact == null) 2 else 1)) return;
@@ -133,10 +167,12 @@ fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64, exact: ?f64) !
     const group = nets.len > 2 or longer != null or exact != null;
     const alone = !group;
     var worst: Report.Miss = .{ .net = 0, .short_by = 0 };
+    const common = target;
     for (nets, 0..) |net, i| {
         const p = t.paths.getPtr(net) orelse continue;
+        target = common + t.offsetOf(goal, net);
         const mate = t.r.s.mate[net];
-        const both = !alone and t.r.s.config.pair_skew_mm > 0 and mate != 0 and t.paths.contains(mate) and std.mem.indexOfScalar(u16, nets, mate) != null;
+        const both = !alone and pairSkew(t.r.s) > 0 and mate != 0 and t.paths.contains(mate) and std.mem.indexOfScalar(u16, nets, mate) != null;
         if (both) {
             if (std.mem.indexOfScalar(u16, nets[0..i], mate) == null) try t.matchPair(.{ net, mate }, target, within);
         } else if (p.changed or target - p.length > within) try t.lengthen(net, p, @max(0, target - p.length));
@@ -201,7 +237,7 @@ fn unitsToFit(t: *Tuner) ![]Unit {
     var out: std.ArrayList(Unit) = .empty;
     next: for (r.nets) |n| {
         if (n.unit.len == 0 or !n.active or r.missingIn(n.unit[0]) > 0) continue;
-        var x: Unit = .{ .nets = n.unit, .skew = s.config.pair_skew_mm };
+        var x: Unit = .{ .nets = n.unit, .skew = pairSkew(s) };
         var found: usize = 0;
         for (n.unit, 0..) |net, i| {
             if (r.nets[net].pour != null or s.orders[net].stops.len > 0) continue :next;
@@ -441,7 +477,8 @@ fn planOnce(t: *Tuner, random: std.Random, x: Unit) ?Plan {
     const along = ends[1].sub(ends[0]);
     const direct = along.len();
     const f = 0.1 + 0.8 * random.float(f64);
-    const sum = x.target * (0.7 + 0.3 * random.float(f64));
+    // Vias and packages leave less for the tracks.
+    const sum = (x.target - t.dieOf(&terms[x.ends[0][0]]) - t.dieOf(&terms[x.ends[0][1]])) * (0.7 + 0.3 * random.float(f64));
     if (sum <= direct or direct < 1e-6) return null;
     var off: [2]f64 = .{ 0, sum };
     for (0..20) |_| {
@@ -584,7 +621,7 @@ fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: *Unit, old: Saved,
 /// Brings the two nets of a pair closer to the length of their group, but only as far as both
 /// can follow: it matters more that they match each other.
 fn matchPair(t: *Tuner, nets: [2]u16, target: f64, within: f64) !void {
-    const skew = t.r.s.config.pair_skew_mm;
+    const skew = pairSkew(t.r.s);
     var short = nets[0];
     var long = nets[1];
     if (t.paths.get(short).?.length > t.paths.get(long).?.length) std.mem.swap(u16, &short, &long);
@@ -638,7 +675,8 @@ fn bridge(t: *Tuner, all: []const Stroke) ![]const Stroke {
                 const k = std.math.clamp((d.x * way.x + d.y * way.y) / l2, 0, 1);
                 const q: Point = .{ .x = x.pts[0].x + way.x * k, .y = x.pts[0].y + way.y * k };
                 const off = q.sub(p).len();
-                if (off < 1e-5 or off >= x.half - 1e-6) continue;
+                // A via reaches further than the track.
+                if (off < 1e-5 or off >= (if (y.layer == null) @max(x.half, y.half) else x.half) - 1e-6) continue;
                 var link = x;
                 link.pts = .{ p, q };
                 if (y.layer != null) link.half = @min(x.half, y.half);
@@ -698,7 +736,7 @@ fn traceWith(t: *Tuner, net: u16, from: usize, to: usize, loose: bool) !void {
             try places.append(a, .{ .at = p, .layer = layer });
             break :new places.items.len - 1;
         });
-        try edges.append(a, .{ .a = ends[0], .b = ends[1], .length = x.pts[1].sub(x.pts[0]).len(), .piece = i });
+        try edges.append(a, .{ .a = ends[0], .b = ends[1], .length = x.pts[1].sub(x.pts[0]).len() * s.pace[layer], .piece = i });
     };
     // A via can also stand on a pad with no track on that layer.
     for (pieces.items, 0..) |x, i| if (x.layer == null) {
@@ -712,12 +750,19 @@ fn traceWith(t: *Tuner, net: u16, from: usize, to: usize, loose: bool) !void {
                 break :new places.items.len - 1;
             };
             const depths = s.board.depths;
-            if (last) |l| try edges.append(a, .{ .a = terms.len + l, .b = terms.len + k, .length = @abs(depths[layer] - depths[places.items[l].layer]), .piece = i });
+            if (last) |l| try edges.append(a, .{ .a = terms.len + l, .b = terms.len + k, .length = @abs(depths[layer] - depths[places.items[l].layer]) * s.via_pace, .piece = i });
             last = k;
         }
     };
-    for (places.items, terms.len..) |q, k| if (t.terminalAt(net, q.at, q.layer)) |term|
+    for (places.items, terms.len..) |q, k| {
+        // How far the copper of what ends here reaches.
+        var reach: f64 = 0;
+        if (loose) for (pieces.items) |x| if (x.layer == null or x.layer.? == q.layer) for (x.pts) |p| {
+            if (q.at.sub(p).len() < near) reach = @max(reach, x.half);
+        };
+        const term = t.terminalAt(net, q.at, q.layer) orelse t.terminalNear(net, q.at, q.layer, reach) orelse continue;
         try edges.append(a, .{ .a = term, .b = k, .length = try t.leadIn(terms[term], q.at, q.layer), .piece = null });
+    }
 
     // Shortest way. There are few branches, so simply repeat until nothing changes.
     const far = std.math.inf(f64);
@@ -738,7 +783,7 @@ fn traceWith(t: *Tuner, net: u16, from: usize, to: usize, loose: bool) !void {
     }
     if (dist[to] == far) return;
 
-    var p: Path = .{ .length = dist[to] };
+    var p: Path = .{ .length = dist[to] + t.dieOf(&terms[from]) + t.dieOf(&terms[to]) };
     const used = try a.alloc(bool, pieces.items.len);
     @memset(used, false);
     for (edges.items) |e| {
@@ -772,7 +817,7 @@ fn traceWith(t: *Tuner, net: u16, from: usize, to: usize, loose: bool) !void {
         p.rest.clearRetainingCapacity();
         p.changed = true;
     }
-    if (terms.len == 2) p.length -= unfold(&p) + try t.skipDetours(&p);
+    if (terms.len == 2) p.length -= t.unfold(&p) + try t.skipDetours(&p);
     try t.paths.put(a, net, p);
 }
 /// Do they go on in the same direction?
@@ -795,6 +840,19 @@ fn terminalAt(t: *Tuner, net: u16, p: Point, layer: usize) ?usize {
     for (s.terminals[net], 0..) |term, i| if (std.mem.indexOfScalar(u32, term.nodes, node) != null) return i;
     return null;
 }
+/// The nearest terminal whose copper is less than `reach` away.
+fn terminalNear(t: *Tuner, net: u16, p: Point, layer: usize, reach: f64) ?usize {
+    var best: ?usize = null;
+    var least = reach - 1e-6;
+    for (t.r.s.terminals[net], 0..) |term, i| for (term.items) |item| if (item.layers.isSet(layer)) for (item.shapes) |shape| {
+        const d = shape.distance(p).d;
+        if (d < least) {
+            least = d;
+            best = i;
+        }
+    };
+    return best;
+}
 /// From where a track reaches a terminal to the middle of its pad. The terminal may be more
 /// than a pad, such as a pad with a short track to a via, so follow that copper.
 fn leadIn(t: *Tuner, term: Space.Terminal, at: Point, layer: usize) !f64 {
@@ -808,6 +866,24 @@ fn leadIn(t: *Tuner, term: Space.Terminal, at: Point, layer: usize) !f64 {
             try spots.append(t.a, .{ .at = if (item.kind == .pad) item.pos else item.shapes[0].pts[0], .layer = l, .pad = item.kind == .pad });
         } else for (item.shapes) |shape| for (shape.pts) |p| try spots.append(t.a, .{ .at = p, .layer = l });
     };
+    // The track may end beside the copper, with only its edge on it. Then go straight to it.
+    const outside = for (term.items) |item| {
+        if (touches(item, at, layer)) break false;
+    } else true;
+    if (outside) {
+        var least = std.math.inf(f64);
+        var nearest: ?@import("Board.zig").Item = null;
+        for (term.items) |item| if (item.layers.isSet(layer)) for (item.shapes) |shape| {
+            const d = shape.distance(at).d;
+            if (d < least) {
+                least = d;
+                nearest = item;
+            }
+        };
+        if (nearest) |item| for (spots.items[1..]) |*y| {
+            if (touches(item, y.at, y.layer)) y.dist = at.sub(y.at).len() * s.pace[layer] + @abs(s.board.depths[layer] - s.board.depths[y.layer]) * s.via_pace;
+        };
+    }
     // Any two places on the same piece are joined along it. Pieces that touch share a place,
     // as an end of one lies on the other.
     var again = true;
@@ -817,7 +893,7 @@ fn leadIn(t: *Tuner, term: Space.Terminal, at: Point, layer: usize) !f64 {
             if (x.dist == std.math.inf(f64) or !touches(item, x.at, x.layer)) continue;
             for (spots.items) |*y| {
                 if (!touches(item, y.at, y.layer)) continue;
-                const d = x.dist + x.at.sub(y.at).len() + @abs(s.board.depths[x.layer] - s.board.depths[y.layer]);
+                const d = x.dist + x.at.sub(y.at).len() * s.pace[x.layer] + @abs(s.board.depths[x.layer] - s.board.depths[y.layer]) * s.via_pace;
                 if (d < y.dist - 1e-9) {
                     y.dist = d;
                     again = true;
@@ -839,7 +915,8 @@ fn touches(item: @import("Board.zig").Item, p: Point, layer: usize) bool {
 
 /// Where a track goes back over itself, as it can at the end of a pair's run, leaves out the
 /// detour. Returns how much shorter that makes the way.
-fn unfold(p: *Path) f64 {
+fn unfold(t: *Tuner, p: *Path) f64 {
+    const pace = t.r.s.pace;
     const tiny = 0.005;
     var saved: f64 = 0;
     var i: usize = 0;
@@ -856,7 +933,7 @@ fn unfold(p: *Path) f64 {
         }
         const old = before.?.pts[1].sub(before.?.pts[0]).len();
         before.?.pts[1] = x.pts[1];
-        saved += old + len - x.pts[1].sub(before.?.pts[0]).len();
+        saved += (old + len - x.pts[1].sub(before.?.pts[0]).len()) * pace[x.layer.?];
         _ = p.way.orderedRemove(i);
         p.changed = true;
     }
@@ -876,7 +953,7 @@ fn unfold(p: *Path) f64 {
             continue;
         }
         const now = y.pts[1].sub(x.pts[0]).len();
-        saved += u.len() + v.len() - now;
+        saved += (u.len() + v.len() - now) * pace[x.layer.?];
         p.changed = true;
         p.way.items[i].pts[1] = y.pts[1];
         _ = p.way.orderedRemove(i + 1);
@@ -924,7 +1001,7 @@ fn skipDetours(t: *Tuner, p: *Path) !f64 {
             if (o.layer == null or o.pts[0].sub(o.pts[1]).len() > 1e-6) try new.append(t.a, o);
         }
         try p.way.replaceRange(t.a, i, best.j - i + 1, new.items);
-        saved += best.gain;
+        saved += best.gain * t.r.s.pace[(x.layer orelse y.layer).?];
         p.changed = true;
     }
     return saved;
@@ -972,8 +1049,9 @@ fn lengthen(t: *Tuner, net: u16, p: *Path, need: f64) !void {
     for ([_]f64{ 1, 0.7, 0.45, 0.25, 0.12 }) |share| {
         var i: usize = 0;
         while (i < p.way.items.len and left > 1e-4) {
-            const added = try t.bump(net, p, i, @max(share * t.r.s.config.bump_mm, 0.02), left);
-            left -= added.length;
+            const pace = if (p.way.items[i].layer) |l| t.r.s.pace[l] else 1;
+            const added = try t.bump(net, p, i, @max(share * t.r.s.config.bump_mm, 0.02), left / pace);
+            left -= added.length * pace;
             i = added.next;
         }
     }

@@ -1028,6 +1028,100 @@ test "a net is made as long as asked for" {
     try testing.expect(length > 48.2 and length < 49.1);
 }
 
+test "nets are matched by the time to the chips" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One net on either side of the board, and one that changes sides.
+    const b = try loadBoard(a,
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 60 40) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
+        \\    (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0") (die_delay 60))
+        \\    (pad "2" smd rect (at 0 10) (size 0.6 0.6) (layers "B.Cu") (net "A1"))
+        \\    (pad "3" smd rect (at 0 20) (size 0.6 0.6) (layers "F.Cu") (net "A2") (die_delay 5)))
+        \\  (footprint "b" (layer "F.Cu") (at 40 10) (property "Reference" "U2")
+        \\    (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0"))
+        \\    (pad "2" smd rect (at 0 10) (size 0.6 0.6) (layers "B.Cu") (net "A1"))
+        \\    (pad "3" smd rect (at 0 20) (size 0.6 0.6) (layers "B.Cu") (net "A2"))))
+    );
+    const speed = [2]f64{ 6, 7 };
+    var config: ar.Config = .{
+        .layers = &.{ .{ .name = "F.Cu", .ps_per_mm = speed[0] }, .{ .name = "B.Cu", .ps_per_mm = speed[1] } },
+        .via_ps_per_mm = 8,
+        // This goes before the 5 ps in the board.
+        .pad_delays = &.{.{ .pad = "U1.3", .ps = 40 }},
+        .match = &.{.{ .nets = &.{"A*"}, .from = "U1", .to = "U2", .target_ps = 300, .within_ps = 0.5, .offsets = &.{.{ .net = "A1", .ps = 20 }} }},
+    };
+    try config.check();
+    var s = try ar.Space.init(a, &b, &config, null);
+    defer s.deinit();
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+    defer r.deinit();
+    const result = try r.run();
+    try testing.expectEqual(0, result.missing);
+    try testing.expectEqual(3, result.lengths.matched);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+    const done = try loadBoard(a, out.written());
+    for ([_][]const u8{ "A0", "A1", "A2" }, [_]f64{ 60, 0, 40 }, [_]f64{ 300, 320, 300 }) |name, die, target| {
+        var time = die;
+        for (done.items) |x| if (std.mem.eql(u8, done.nets[x.net].name, name)) switch (x.kind) {
+            .via => time += 1.6 * 8,
+            .track => time += speed[if (x.layers.isSet(0)) 0 else 1] * x.shapes[0].pts[0].sub(x.shapes[0].pts[x.shapes[0].pts.len - 1]).len(),
+            .pad => {
+                var d = std.math.inf(f64);
+                for (done.items) |y| if (y.kind == .track and y.net == x.net) for (y.shapes[0].pts) |p| {
+                    d = @min(d, p.sub(x.pos).len());
+                };
+                time += speed[if (x.layers.isSet(0)) 0 else 1] * d;
+            },
+        };
+        try testing.expectApproxEqAbs(target, time, 2);
+    }
+    // Typing errors don't go unnoticed.
+    config.pad_delays = &.{.{ .pad = "U1.9", .ps = 40 }};
+    try testing.expectError(error.UnknownPad, ar.Space.init(a, &b, &config, null));
+    config.match = &.{.{ .nets = &.{"A*"}, .length_mm = 50 }};
+    try testing.expectError(error.BadConfig, config.check());
+}
+
+test "lengths are measured where only the edges of the copper meet" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The locked track from U2 is thin, and the earlier track ends just beside its end. The other
+    // net has a via that the track doesn't end in the middle of.
+    const before =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 50 40) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
+        \\    (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0"))
+        \\    (pad "2" smd rect (at 0 10) (size 0.6 0.6) (layers "F.Cu") (net "A1")))
+        \\  (footprint "b" (layer "F.Cu") (at 40 10) (property "Reference" "U2")
+        \\    (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A0"))
+        \\    (pad "2" smd rect (at 0 10) (size 0.6 0.6) (layers "B.Cu") (net "A1")))
+        \\  (segment (start 30 10) (end 40 10) (width 0.1) (locked yes) (layer "F.Cu") (net "A0"))
+    ;
+    const tracks =
+        \\  (segment (start 10 10) (end 29.9 10.05) (width 0.25) (layer "F.Cu") (net "A0"))
+        \\  (segment (start 10 20) (end 24.8 20.1) (width 0.25) (layer "F.Cu") (net "A1"))
+        \\  (via (at 25 20) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A1"))
+        \\  (segment (start 25 20) (end 40 20) (width 0.25) (layer "B.Cu") (net "A1"))
+    ;
+    const b = try loadBoard(a, before ++ ")");
+    const old = try loadBoard(a, before ++ tracks ++ ")");
+    // Both are 30 mm long, one of them and a via.
+    const config: ar.Config = .{ .fit_share = 0, .match = &.{
+        .{ .nets = &.{"A0"}, .from = "U1", .to = "U2", .within_mm = 0.1, .length_mm = 30 },
+        .{ .nets = &.{"A1"}, .from = "U1", .to = "U2", .within_mm = 0.1, .length_mm = 31.6 },
+    } };
+    const result = (try resumeFrom(a, &b, &old, &config)).result;
+    try testing.expectEqual(0, result.missing);
+    try testing.expectEqual(0, result.lengths.unmeasured.len);
+    try testing.expectEqual(2, result.lengths.matched);
+}
+
 test "a walled-in pad doesn't make the router search the whole board" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

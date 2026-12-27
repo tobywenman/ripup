@@ -54,6 +54,12 @@ h: u32,
 /// Grid points per layer.
 area: u32,
 layer_cost: []const f32,
+/// What 1 mm of track counts per layer when nets are matched, and 1 mm of via: 1, or the time it
+/// takes in units of `ps_per_mm`.
+pace: []const f64,
+via_pace: f64,
+/// The average of the layers with tracks. 0 if nets are matched by length.
+ps_per_mm: f64,
 routable: []const bool,
 kinds: []const Kind,
 /// Nets that are not to be routed.
@@ -160,6 +166,36 @@ fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, o
             if (std.mem.eql(u8, c.name, l.name)) break;
         } else return error.UnknownLayer;
     }
+    for (config.match) |m| for (m.offsets) |o| {
+        for (board.nets) |n| {
+            if (std.mem.eql(u8, n.name, o.net)) break;
+        } else return error.UnknownNet;
+    };
+    for (config.pad_delays) |d| {
+        for (board.items) |x| {
+            if (x.isPad(d.pad)) break;
+        } else return error.UnknownPad;
+    }
+    const pace = try arena.alloc(f64, layers);
+    @memset(pace, 1);
+    var via_pace: f64 = 1;
+    var average: f64 = 0;
+    if (config.timed()) {
+        var count: f64 = 0;
+        for (board.layers, routable, pace) |l, route, *p| {
+            p.* = 0;
+            for (config.layers) |c| if (std.mem.eql(u8, c.name, l.name)) {
+                p.* = c.ps_per_mm orelse 0;
+            };
+            if (!route) continue;
+            if (p.* == 0) return error.LayerWithoutSpeed;
+            average += p.*;
+            count += 1;
+        }
+        average /= @max(1, count);
+        for (pace) |*p| p.* = if (p.* == 0) 1 else p.* / average;
+        if (config.via_ps_per_mm) |v| via_pace = v / average;
+    }
 
     var all: Board.LayerSet = .empty;
     var tracks: Board.LayerSet = .empty;
@@ -263,6 +299,9 @@ fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, o
         .h = h,
         .area = w * h,
         .layer_cost = layer_cost,
+        .pace = pace,
+        .via_pace = via_pace,
+        .ps_per_mm = average,
         .routable = routable,
         .kinds = kinds.items,
         .skip = skip,

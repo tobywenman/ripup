@@ -210,7 +210,27 @@ those it couldn't measure.
   that of a clock; nets that are longer already are listed.
   The two nets of a pair in a group only get longer as far as both can.
 - Lengths run from pad to pad, with vias and with locked tracks on the way, so don't subtract those from `length_mm`. Their depth comes from the board's stackup, or from its thickness with evenly spaced
-  layers if it has none.
+  layers if it has none. A `die_length` that a pad has in the board counts too.
+
+Signals don't travel equally fast on all layers, and packages of large chips add a different delay per pin. So for fast buses,
+match by time from chip to chip instead:
+
+```zig
+.layers = .{ .{ .name = "F.Cu", .ps_per_mm = 6.16 }, .{ .name = "In2.Cu", .ps_per_mm = 6.98 } },
+.via_ps_per_mm = 7,
+.pair_skew_ps = 1,
+.pad_delays = .{ .{ .pad = "U1.A5", .ps = 92.4 } },
+.match = .{
+    .{ .nets = .{"DDR4_ADR*"}, .from = "U1", .to = "U5", .target_ps = 440, .within_ps = 4, .offsets = .{ .{ .net = "DDR4_ADR3", .ps = -5 } } },
+},
+```
+
+- Every layer that Ripup may use for tracks needs a `ps_per_mm`. Once one has it, all matching is by time, and `length_mm` and
+  `longer_mm` are refused. Without `target_ps`, the group follows its slowest net.
+- `via_ps_per_mm` is per mm of depth. If it isn't given, vias count like the average layer.
+- Package delays come from the `die_delay` of the pads in the board, or from `pad_delays`, which goes first.
+- `offsets` are for nets that should arrive later than the others, or earlier if negative.
+- Without `within_ps` and `pair_skew_ps`, the limits in mm hold, at the average speed of the layers.
 
 `ripup info` lists pads that no track can reach. `config/two_layer.zon`, `config/four_layer.zon` and `config/large.zon` are starting points.
 

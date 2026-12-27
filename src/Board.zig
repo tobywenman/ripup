@@ -32,6 +32,9 @@ pub const Item = struct {
     footprint: ?u32 = null,
     /// Name of the pad.
     pin: []const u8 = "",
+    /// From the pad to the chip in the package, in mm and in ps.
+    die_mm: f64 = 0,
+    die_ps: f64 = 0,
     /// Where a track or via is in the file.
     node: ?Node = null,
     locked: bool = false,
@@ -43,6 +46,12 @@ pub const Item = struct {
     join: ?PourJoin = null,
     /// Direction of the thermal spokes, relative to the pad.
     spoke_angle: f64 = 90,
+
+    /// Is this the pad with a name such as "U1.A5"?
+    pub fn isPad(x: Item, name: []const u8) bool {
+        return x.kind == .pad and name.len == x.part.len + 1 + x.pin.len and
+            std.mem.startsWith(u8, name, x.part) and name[x.part.len] == '.' and std.mem.endsWith(u8, name, x.pin);
+    }
 
     pub fn box(a: Item) geom.Box {
         var b: geom.Box = .{};
@@ -332,6 +341,8 @@ const Loader = struct {
         try l.items.append(l.arena, .{
             .kind = .pad,
             .pin = n.str(1) orelse "",
+            .die_mm = try n.childNum("die_length") orelse 0,
+            .die_ps = try n.childNum("die_delay") orelse 0,
             .net = try l.netId(n),
             .layers = layers,
             .shapes = if (unplated) &.{} else shapes.items,

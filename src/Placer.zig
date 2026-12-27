@@ -81,6 +81,7 @@ pub fn run(gpa: std.mem.Allocator, arena: std.mem.Allocator, rules: Rules, confi
     var c = config.*;
     // The final run after the moves does the rest.
     c.pair_skew_mm = 0;
+    c.pair_skew_ps = null;
     c.match = &.{};
     c.repair_passes = 1;
     c.progress = false;
@@ -631,7 +632,12 @@ fn directLength(a: std.mem.Allocator, board: *const Board, net: u16) !f64 {
 fn isMeant(p: *const Placer, board: *const Board, tracks: []const Board.Item, net: u16, length: f64) bool {
     for (p.match) |m| {
         if (!inGroup(m, board.nets[net].name)) continue;
-        if (m.length_mm) |target| {
+        const by_time = if (m.target_ps) |ps| at_most: {
+            var fastest = std.math.inf(f64);
+            for (p.config.layers) |l| fastest = @min(fastest, l.ps_per_mm orelse fastest);
+            break :at_most ps / fastest;
+        } else null;
+        if (m.length_mm orelse by_time) |target| {
             if (length <= target + p.config.detour_mm) return true;
             continue;
         }
