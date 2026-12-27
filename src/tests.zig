@@ -1025,3 +1025,29 @@ test "a net is made as long as asked for" {
     const length = lengthOf(try loadBoard(a, out.written()), "A0");
     try testing.expect(length > 48.2 and length < 49.1);
 }
+
+test "a walled-in pad doesn't make the router search the whole board" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 110 110) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 20 20) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 0.3 0.3) (layers "F.Cu") (net "A")))
+        \\  (footprint "b" (layer "F.Cu") (at 90 90) (property "Reference" "U2") (pad "1" smd rect (at 0 0) (size 0.3 0.3) (layers "F.Cu") (net "A")))
+        \\  (segment (start 19.6 19.6) (end 20.4 19.6) (width 0.2) (layer "F.Cu") (net "B"))
+        \\  (segment (start 20.4 19.6) (end 20.4 20.4) (width 0.2) (layer "F.Cu") (net "B"))
+        \\  (segment (start 20.4 20.4) (end 19.6 20.4) (width 0.2) (layer "F.Cu") (net "B"))
+        \\  (segment (start 19.6 20.4) (end 19.6 19.6) (width 0.2) (layer "F.Cu") (net "B")))
+    ;
+    const b = try loadBoard(a, source);
+    const config: ar.Config = .{ .grid_mm = 0.1, .fine_pass = false };
+    var s = try ar.Space.init(a, &b, &config, null);
+    defer s.deinit();
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+    defer r.deinit();
+    const result = try r.run();
+    try testing.expectEqual(1, result.missing);
+    // Only set when it had to search everywhere.
+    for (r.nets) |n| try testing.expect(!n.reachable);
+}

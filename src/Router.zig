@@ -104,6 +104,8 @@ const Net = struct {
     /// Routed since it was last ripped up, even if with gaps.
     routed: bool = false,
     pour: ?usize = null,
+    /// Known to have no pad that is walled in by copper that can't move.
+    reachable: bool = false,
     /// Around its pads.
     box: Bounds = undefined,
 };
@@ -694,13 +696,16 @@ const Worker = struct {
                 };
             }
             left -= 1;
-            const found = w.findPath(net, pieces.items, @intCast(current), if ((r.strict and n.pour == null) or w.avoided.items.len > 0) 200_000 else std.math.maxInt(usize)) catch |e| switch (e) {
+            const found = w.findPath(net, pieces.items, @intCast(current), if ((r.strict and n.pour == null) or w.avoided.items.len > 0) 200_000 else if (n.pour == null and !n.reachable) 1_000_000 else std.math.maxInt(usize)) catch |e| switch (e) {
                 error.LongSearch => if (n.wires.len > 0 or (r.quick and r.strict)) null else if (try w.shutIn(a, net, pieces.items)) |p| {
                     try n.gaps.append(w.arena.allocator(), pieces.items[p].nodes.items[0]);
                     for (pieces.items[p].nodes.items) |node| w.label[node].of = 0;
                     pieces.items[p].nodes = .empty;
                     continue;
-                } else try w.findPath(net, pieces.items, @intCast(current), std.math.maxInt(usize)),
+                } else long: {
+                    if (!r.strict and w.avoided.items.len == 0) n.reachable = true;
+                    break :long try w.findPath(net, pieces.items, @intCast(current), std.math.maxInt(usize));
+                },
                 else => return e,
             };
             const link = found orelse {
