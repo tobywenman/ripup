@@ -227,7 +227,7 @@ pub const Worker = struct {
     strokes: std.ArrayList(Stroke) = .empty,
 
     /// Routes a net, or both nets of a pair.
-    fn routeUnit(w: *Worker, net: u16) !void {
+    pub fn routeUnit(w: *Worker, net: u16) !void {
         const r = w.r;
         const unit = r.nets[net].unit;
         if (unit.len < 2) return w.route(net);
@@ -407,7 +407,7 @@ pub const Worker = struct {
                 try p.nodes.appendSlice(a, nodes);
                 for (nodes) |node| w.setLabel(node, @intCast(i));
             }
-            part.* = w.findPath(net, &two, 0, 200_000) catch |e| switch (e) {
+            part.* = w.findPath(net, &two, 0, 50_000) catch |e| switch (e) {
                 error.LongSearch => null,
                 else => return e,
             } orelse return &.{};
@@ -543,6 +543,7 @@ pub const Worker = struct {
             if (open.f >= best.cost) break;
             steps += 1;
             if (r.quick and steps > 500_000) break;
+            if (r.hasty and steps > 50_000) break;
             const node = open.node;
             const base = w.at[node].cost;
             if (open.cost > base) continue;
@@ -760,7 +761,7 @@ pub const Worker = struct {
                 };
             }
             left -= 1;
-            const found = w.findPath(net, pieces.items, @intCast(current), if ((r.strict and n.pour == null) or w.avoided.items.len > 0) 200_000 else if (n.pour == null and !n.reachable) 1_000_000 else std.math.maxInt(usize)) catch |e| switch (e) {
+            const found = w.findPath(net, pieces.items, @intCast(current), if (r.hasty and r.quick) 50_000 else if ((r.strict and n.pour == null) or r.hasty or w.avoided.items.len > 0) 200_000 else if (n.pour == null and !n.reachable) 1_000_000 else std.math.maxInt(usize)) catch |e| switch (e) {
                 error.LongSearch => if (n.wires.len > 0 or r.hasty or (r.quick and r.strict)) null else if (try w.shutIn(a, net, pieces.items)) |p| {
                     try n.gaps.append(w.arena.allocator(), pieces.items[p].nodes.items[0]);
                     for (pieces.items[p].nodes.items) |node| w.label[node].of = 0;
@@ -1243,7 +1244,7 @@ pub fn copyLinks(a: std.mem.Allocator, links: []const Link) ![]Link {
     return out;
 }
 
-fn copyWires(a: std.mem.Allocator, wires: []const Wire) ![]const Wire {
+pub fn copyWires(a: std.mem.Allocator, wires: []const Wire) ![]const Wire {
     const out = try a.dupe(Wire, wires);
     for (out) |*x| {
         x.pts = try a.dupe(Point, x.pts);
@@ -1476,7 +1477,7 @@ const Old = struct {
     apart: f64 = 0,
 };
 /// By how much the track lengths of a finished pair differ. 0 for anything else.
-fn apartOf(r: *Router, net: u16) f64 {
+pub fn apartOf(r: *Router, net: u16) f64 {
     const unit = r.nets[net].unit;
     if (unit.len != 2 or r.missingIn(net) > 0) return 0;
     var length: [2]f64 = undefined;
@@ -1555,7 +1556,7 @@ fn missingAll(r: *Router) usize {
     for (r.nets) |x| n += x.gaps.items.len;
     return n;
 }
-fn missingIn(r: *Router, net: u16) usize {
+pub fn missingIn(r: *Router, net: u16) usize {
     var n: usize = 0;
     for (r.nets[net].unit) |m| n += r.nets[m].gaps.items.len;
     return n;
@@ -1734,7 +1735,7 @@ fn isPaired(r: *Router, net: u16) bool {
 }
 
 /// `length` includes that of the `wires`.
-fn netCost(r: *Router, net: u16, links: []const Link, wires: []const Wire, tuned: ?[]const Stroke) struct { cost: f64, vias: u32, length: f64, wire: f64 } {
+pub fn netCost(r: *Router, net: u16, links: []const Link, wires: []const Wire, tuned: ?[]const Stroke) struct { cost: f64, vias: u32, length: f64, wire: f64 } {
     if (tuned) |x| return r.strokesCost(net, wires, x);
     const apart: f64 = if (r.isPaired(net)) r.s.config.pair_split_cost else 1;
     var cost: f64 = 0;
@@ -1836,6 +1837,15 @@ fn clashes(r: *Router, net: u16, raise: bool) bool {
     return found;
 }
 
+/// Keeps this kind of copper out of a circle, on all layers, or lets it back in.
+pub fn block(r: *Router, kind: usize, at: Point, radius: f64, on: bool) !void {
+    const s = r.s;
+    var it = s.near(.{ .pts = &.{at}, .r = 0 }, radius);
+    while (it.next()) |xy| for (0..s.board.layers.len) |l| {
+        const u = &r.users[kind][l * s.area + xy];
+        if (on) u.* += 1 else u.* -= 1;
+    };
+}
 /// Stops keeping other nets away.
 pub fn freeOne(r: *Router, net: u16) void {
     const n = &r.nets[net];

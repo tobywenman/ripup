@@ -196,9 +196,11 @@ leg, use one `match` group for each two parts.
 ```
 
 After routing, shorter tracks get bumps, up to `bump_mm` high, until they match the longest one. In the last part of the time
-(`fit_share`, a quarter by default), nets that still have the wrong length are routed anew, together with some of their
-neighbours: short ones go a longer way round, and long ones get the direct way. This leaves out pairs, nets with a copper area,
-nets that are matched on several legs and those in `order`. The output lists nets that are still too short or too long, and
+(`fit_share`, a quarter by default), nets and pairs that still have the wrong length are routed anew: short ones go a longer way
+round, and long ones get the direct way. Others in their way are routed anew too, and may end up to a fifth longer if no length
+was asked for them. A change stays if the lengths are better in all and nothing opens. This leaves out nets with a copper area,
+nets that are matched on several legs and those in `order`. On crowded boards it needs time, so raise `fit_share` when you
+resume a finished board. The output lists nets that are still too short or too long, and
 those it couldn't measure.
 
 - `pair_skew_mm` is how much the two tracks of a pair may differ. This is on by default; 0 turns it off. Pairs that visit

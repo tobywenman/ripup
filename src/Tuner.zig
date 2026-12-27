@@ -43,6 +43,8 @@ report: Report = .{},
 misses: std.ArrayList(Report.Miss) = .empty,
 unmeasured: std.ArrayList(u16) = .empty,
 aims: std.ArrayList(Aim) = .empty,
+/// Nets that `fit` routed anew, so that their paths are out of date.
+changed: std.AutoHashMapUnmanaged(u16, void) = .empty,
 /// Between which terminals the path of a net was measured.
 measured: std.AutoHashMapUnmanaged(u16, [2]usize) = .empty,
 
@@ -85,6 +87,10 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
     if (s.config.pair_skew_mm > 0) for (r.nets) |n| if (n.unit.len == 2) {
         const legs = try r.workers[0].legs(a, n.unit);
         if (legs.len < 2) {
+            for (n.unit) |net| if (t.changed.contains(net)) if (t.measured.get(net)) |ends| {
+                _ = t.paths.remove(net);
+                try t.trace(net, ends[0], ends[1]);
+            };
             try t.match(n.unit, s.config.pair_skew_mm, null, null);
             continue;
         }
@@ -137,7 +143,7 @@ fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64, exact: ?f64) !
         const short = target - p.length;
         if (group) {
             t.report.compared += 1;
-            if (mate == 0) if (t.measured.get(net)) |ends| try t.aims.append(t.a, .{ .net = net, .ends = ends, .target = target, .within = within, .length = p.length });
+            if (t.measured.get(net)) |ends| try t.aims.append(t.a, .{ .net = net, .ends = ends, .target = target, .within = within, .length = p.length });
             if (@abs(short) <= within + 1e-6) t.report.matched += 1 else try t.misses.append(t.a, .{ .net = net, .short_by = short });
         } else if (short > worst.short_by) worst = .{ .net = net, .short_by = short };
     }
@@ -147,49 +153,106 @@ fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64, exact: ?f64) !
 }
 
 /// Nets that `fit` takes out in one try.
-const most_at_once = 5;
-fn missBy(x: Aim) f64 {
-    return @max(0, @abs(x.target - x.length) - x.within);
+const most_at_once = 6;
+/// How much worse the lengths may get in a step back, in all.
+const most_worse = 1.5;
+/// A net or a pair that `fit` can route anew. One without a target only has to stay connected.
+const Unit = struct {
+    nets: []const u16,
+    aimed: bool = false,
+    ends: [2][2]usize = undefined,
+    target: f64 = 0,
+    within: f64 = 0,
+    length: [2]f64 = @splat(0),
+    skew: f64 = 0,
+
+    fn miss(x: Unit) f64 {
+        if (!x.aimed) return 0;
+        var sum: f64 = 0;
+        for (x.length[0..x.nets.len]) |l| sum += @max(0, @abs(x.target - l) - x.within);
+        if (x.nets.len == 1) return sum;
+        return sum / 2 + @max(0, @abs(x.length[0] - x.length[1]) - x.skew);
+    }
+    fn ripUp(x: Unit, r: *Router) void {
+        for (x.nets) |net| r.ripUpOne(net);
+    }
+};
+/// All that may be routed anew.
+fn unitsToFit(t: *Tuner) ![]Unit {
+    const r = t.r;
+    const s = r.s;
+    var out: std.ArrayList(Unit) = .empty;
+    next: for (r.nets) |n| {
+        if (n.unit.len == 0 or !n.active or r.missingIn(n.unit[0]) > 0) continue;
+        var x: Unit = .{ .nets = n.unit, .skew = s.config.pair_skew_mm };
+        var found: usize = 0;
+        for (n.unit, 0..) |net, i| {
+            if (r.nets[net].pour != null or s.orders[net].stops.len > 0) continue :next;
+            for (t.aims.items) |aim| if (aim.net == net) {
+                found += 1;
+                x.ends[i] = aim.ends;
+                x.length[i] = aim.length;
+                x.target = aim.target;
+                x.within = aim.within;
+            };
+        }
+        // With several legs to match, one would suffer for the other.
+        if (found > n.unit.len) continue;
+        if (found > 0) {
+            if (found < n.unit.len) continue;
+            for (n.unit) |net| if (!for (t.aims.items) |aim| {
+                if (aim.net == net) break true;
+            } else false) continue :next;
+            x.aimed = true;
+        }
+        try out.append(t.a, x);
+    }
+    return out.items;
 }
-/// Routes nets anew that bumps alone don't give the right length, together with some of their
-/// neighbours. Changes stay if the lengths are better in all and nothing opens.
+/// Routes nets anew that bumps alone don't give the right length, together with others that are
+/// in their way. Changes stay if the lengths are better in all and nothing opens.
 fn fit(t: *Tuner) !void {
     const r = t.r;
     const s = r.s;
     const w = &r.workers[0];
     if (s.config.fit_share == 0) return;
     if (r.stop) |stop| if (stop.fitting()) return;
-    // A net that has to match on several legs would lose one for the other.
-    var list: std.ArrayList(Aim) = .empty;
-    for (t.aims.items) |x| {
-        var n: u32 = 0;
-        for (t.aims.items) |y| n += @intFromBool(x.net == y.net);
-        if (n == 1 and r.nets[x.net].pour == null and r.nets[x.net].gaps.items.len == 0 and s.orders[x.net].stops.len == 0) try list.append(t.a, x);
-    }
-    const aims = list.items;
+    const units = try t.unitsToFit();
+    var wrong: std.ArrayList(usize) = .empty;
     var total: f64 = 0;
-    for (aims) |x| total += missBy(x);
+    var aimed_at: usize = 0;
+    for (units) |x| {
+        total += x.miss();
+        aimed_at += @intFromBool(x.aimed);
+    }
     if (total == 0) return;
     const first = total;
     const a = t.a;
     // Pairs still need what was measured before.
     const paths = t.paths;
     const measured = t.measured;
+    var temp: std.heap.ArenaAllocator = .init(r.gpa);
+    defer temp.deinit();
+    t.a = temp.allocator();
     defer {
         t.a = a;
         t.paths = paths;
         t.measured = measured;
     }
-    var temp: std.heap.ArenaAllocator = .init(r.gpa);
-    defer temp.deinit();
-    t.a = temp.allocator();
+    var changed: std.AutoHashMapUnmanaged(u16, void) = .empty;
     var prng: std.Random.DefaultPrng = .init(1);
     const random = prng.random();
     r.strict = true;
     r.hasty = true;
+    // A step back now and then finds better places in the end, so remember the best so far.
+    var least = total;
+    var best: std.heap.ArenaAllocator = .init(r.gpa);
+    defer best.deinit();
+    var best_units: []const Unit = &.{};
+    var best_ways: []Saved = &.{};
     var tries: u32 = 0;
-    var idle: u32 = 0;
-    while (total > 0 and idle < 20 * aims.len) : (tries += 1) {
+    var idle: usize = 0;
+    while (total > 0 and idle < 20 * aimed_at) : (tries += 1) {
         if (r.stop) |stop| if (stop.fitting()) break;
         if (tries % 50 == 49) try r.tidy();
         idle += 1;
@@ -197,141 +260,301 @@ fn fit(t: *Tuner) !void {
         t.measured = .empty;
         _ = temp.reset(.retain_capacity);
 
-        // One with the wrong length, and some that are in its way.
+        wrong.clearRetainingCapacity();
+        for (units, 0..) |x, i| if (x.miss() > 0) try wrong.append(a, i);
         var some: [most_at_once]usize = undefined;
-        some[0] = while (true) {
-            const i = random.uintLessThan(usize, aims.len);
-            if (missBy(aims[i]) > 0) break i;
-        };
+        some[0] = wrong.items[random.uintLessThan(usize, wrong.items.len)];
+        var olds: [most_at_once]Saved = undefined;
+        const main = units[some[0]];
+        olds[0] = try .of(t.a, r, main.nets);
+        main.ripUp(r);
         var count: usize = 1;
-        const more = random.uintLessThan(usize, most_at_once);
-        for (0..12) |_| {
-            if (count > more) break;
-            const i = random.uintLessThan(usize, aims.len);
-            if (std.mem.indexOfScalar(usize, some[0..count], i) != null or !r.nets[aims[i].net].box.overlaps(r.nets[aims[some[0]].net].box)) continue;
-            some[count] = i;
-            count += 1;
+        const plan: ?Plan = if (random.uintLessThan(u32, 5) > 0) t.planFor(random, main) else null;
+        // Either whatever is in the way, or some others at random.
+        const found = if (random.boolean()) try t.blockers(w, random, main, plan, units, some[0], some[1..]) else some: {
+            const more = random.uintLessThan(usize, most_at_once - 1);
+            var n: usize = 0;
+            for (0..20) |_| {
+                if (n == more) break;
+                const i = random.uintLessThan(usize, units.len);
+                if (!units[i].aimed or std.mem.indexOfScalar(usize, some[0 .. n + 1], i) != null or !r.nets[units[i].nets[0]].box.overlaps(r.nets[main.nets[0]].box)) continue;
+                n += 1;
+                some[n] = i;
+            }
+            break :some n;
+        };
+        if (found) |n| {
+            for (some[1..][0..n], olds[1..][0..n]) |i, *o| {
+                o.* = try .of(t.a, r, units[i].nets);
+                units[i].ripUp(r);
+            }
+            count += n;
         }
         const mine = some[0..count];
-        var before: f64 = 0;
-        var olds: [most_at_once]Saved = undefined;
-        for (mine, olds[0..count]) |i, *o| {
-            before += missBy(aims[i]);
-            o.* = try .of(t.a, r, aims[i].net);
-            r.ripUpOne(aims[i].net);
+        // The one with the wrong length goes first, the others in any order.
+        var left = count - 1;
+        while (left > 1) : (left -= 1) {
+            const k = 1 + random.uintLessThan(usize, left);
+            std.mem.swap(usize, &some[left], &some[k]);
+            std.mem.swap(Saved, &olds[left], &olds[k]);
         }
+        var before: f64 = 0;
+        for (mine) |i| before += units[i].miss();
+        const slack = if (random.uintLessThan(u32, 4) == 0) most_worse * random.float(f64) else -1e-3;
         var after: f64 = 0;
-        var lengths: [most_at_once]f64 = undefined;
-        const ok = for (mine, lengths[0..count]) |i, *length| {
-            length.* = try t.aimed(w, random, aims[i]) orelse break false;
-            var x = aims[i];
-            x.length = length.*;
-            after += missBy(x);
-            if (after >= before - 1e-3) break false;
+        var news: [most_at_once]Unit = undefined;
+        const ok = found != null and for (mine, olds[0..count], news[0..count], 0..) |i, o, *new, k| {
+            new.* = units[i];
+            if (!try t.aimed(w, random, new, o, if (k == 0) plan else null)) break false;
+            after += new.miss();
+            if (after > before + slack) break false;
         } else true;
         if (!ok) {
-            for (mine) |i| r.ripUpOne(aims[i].net);
-            for (mine, olds[0..count]) |i, o| try o.putBack(r, aims[i].net);
+            for (mine) |i| units[i].ripUp(r);
+            for (olds[0..count]) |o| try o.putBack(r);
             continue;
         }
-        for (mine, lengths[0..count]) |i, length| {
-            aims[i].length = length;
-            const n = &r.nets[aims[i].net];
-            if (n.tuned) |x| n.tuned = try a.dupe(Stroke, x);
+        if (after >= before and total <= least and best_ways.len == 0) {
+            // These are the best so far, apart from the ones that were just changed.
+            _ = best.reset(.retain_capacity);
+            best_units = try best.allocator().dupe(Unit, units);
+            best_ways = try best.allocator().alloc(Saved, units.len);
+            for (units, best_ways, 0..) |x, *o, i| o.* = if (std.mem.indexOfScalar(usize, mine, i)) |k| try olds[k].copy(best.allocator()) else try .of(best.allocator(), r, x.nets);
+        }
+        for (mine, news[0..count]) |i, new| {
+            units[i] = new;
+            for (new.nets) |net| {
+                try changed.put(a, net, {});
+                const n = &r.nets[net];
+                if (n.tuned) |x| n.tuned = try a.dupe(Stroke, x);
+            }
         }
         total = 0;
-        for (aims) |x| total += missBy(x);
-        idle = 0;
+        for (units) |x| total += x.miss();
+        if (total < least - 1e-3) {
+            least = total;
+            best_ways = &.{};
+            idle = 0;
+        }
+    }
+    if (best_ways.len > 0) {
+        for (units) |x| x.ripUp(r);
+        for (best_ways) |o| try o.putBack(r);
+        @memcpy(units, best_units);
+        total = least;
     }
     try r.tidy();
     if (s.config.progress) std.debug.print("  lengths: {d} tries, {d:.1} mm wrong in all instead of {d:.1}\n", .{ tries, total, first });
 
-    for (aims) |x| {
+    for (units) |x| if (x.aimed) for (x.nets, x.length[0..x.nets.len]) |net, length| {
         const k = for (t.misses.items, 0..) |m, k| {
-            if (m.net == x.net) break k;
+            if (m.net == net) break k;
         } else null;
         if (k) |i| {
             _ = t.misses.orderedRemove(i);
         } else t.report.matched -= 1;
-        if (missBy(x) <= 1e-6) t.report.matched += 1 else try t.misses.append(a, .{ .net = x.net, .short_by = x.target - x.length });
-    }
+        if (@abs(x.target - length) <= x.within + 1e-6) t.report.matched += 1 else try t.misses.append(a, .{ .net = net, .short_by = x.target - length });
+    };
+    t.changed = changed;
 }
 const Saved = struct {
-    links: []const Router.Link,
-    wires: @FieldType(Router.Net, "wires"),
-    tuned: ?[]const Stroke,
+    const One = struct { links: []const Router.Link, wires: @FieldType(Router.Net, "wires"), tuned: ?[]const Stroke };
+    nets: []const u16,
+    old: [2]One = undefined,
+    apart: f64,
+    length: f64 = 0,
+    /// How much of it a pair runs side by side.
+    beside: f64 = 0,
 
-    fn of(a: std.mem.Allocator, r: *Router, net: u16) !Saved {
-        const n = r.nets[net];
-        return .{ .links = try Router.copyLinks(a, n.links.items), .wires = n.wires, .tuned = n.tuned };
+    fn of(a: std.mem.Allocator, r: *Router, nets: []const u16) !Saved {
+        var out: Saved = .{ .nets = nets, .apart = r.apartOf(nets[0]) };
+        for (nets, out.old[0..nets.len]) |net, *o| {
+            const n = r.nets[net];
+            o.* = .{ .links = try Router.copyLinks(a, n.links.items), .wires = try Router.copyWires(a, n.wires), .tuned = n.tuned };
+            const c = r.netCost(net, n.links.items, n.wires, n.tuned);
+            out.length += c.length;
+            if (nets.len == 2) out.beside = c.wire;
+        }
+        return out;
     }
-    fn putBack(o: Saved, r: *Router, net: u16) !void {
-        const n = &r.nets[net];
-        n.links = .fromOwnedSlice(try Router.copyLinks(r.workers[0].arena.allocator(), o.links));
-        n.wires = o.wires;
-        n.tuned = o.tuned;
-        n.routed = true;
-        try r.occupyOne(net);
+    fn copy(x: Saved, a: std.mem.Allocator) !Saved {
+        var out = x;
+        for (out.old[0..x.nets.len]) |*o| {
+            o.links = try Router.copyLinks(a, o.links);
+            o.wires = try Router.copyWires(a, o.wires);
+        }
+        return out;
+    }
+    /// Does a pair run side by side for a clearly shorter stretch than before?
+    fn cameApart(x: Saved, r: *Router) bool {
+        if (x.beside == 0) return false;
+        const n = r.nets[x.nets[0]];
+        return r.netCost(x.nets[0], n.links.items, n.wires, n.tuned).wire < 0.7 * x.beside;
+    }
+    fn putBack(x: Saved, r: *Router) !void {
+        for (x.nets, x.old[0..x.nets.len]) |net, o| {
+            const n = &r.nets[net];
+            n.links = .fromOwnedSlice(try Router.copyLinks(r.workers[0].arena.allocator(), o.links));
+            n.wires = try Router.copyWires(r.workers[0].arena.allocator(), o.wires);
+            n.tuned = o.tuned;
+            n.routed = true;
+            try r.occupyOne(net);
+        }
     }
 };
-/// Routes a net with about the right length and adds bumps. Returns the length, or null if
-/// there is no way.
-fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: Aim) !?f64 {
+/// How to make a way longer: a net goes past `node`, and a pair round a circle at `at`.
+const Plan = struct { node: u32, at: Point, radius: f64 };
+/// A random plan that gives the net about the length it needs. Null if it needs none.
+fn planFor(t: *Tuner, random: std.Random, x: Unit) ?Plan {
+    if (!x.aimed) return null;
+    // Many places are taken.
+    for (0..12) |_| if (t.planOnce(random, x)) |p| return p;
+    return null;
+}
+fn planOnce(t: *Tuner, random: std.Random, x: Unit) ?Plan {
     const r = t.r;
     const s = r.s;
-    const ends = [2]Point{ r.middle(s.terminals[x.net][x.ends[0]].nodes), r.middle(s.terminals[x.net][x.ends[1]].nodes) };
+    const terms = s.terminals[x.nets[0]];
+    const ends = [2]Point{ r.middle(terms[x.ends[0][0]].nodes), r.middle(terms[x.ends[0][1]].nodes) };
     const along = ends[1].sub(ends[0]);
     const direct = along.len();
-    var best: ?f64 = null;
-    var kept: ?Saved = null;
-    for (0..4) |try_nr| {
-        w.detour = null;
-        defer w.detour = null;
-        if (try_nr > 0) {
-            // A place from which both ends together are about the right length away.
-            const f = 0.1 + 0.8 * random.float(f64);
-            const sum = x.target * (0.7 + 0.3 * random.float(f64));
-            if (sum <= direct or direct < 1e-6) break;
-            var off: [2]f64 = .{ 0, sum };
-            for (0..20) |_| {
-                const m = (off[0] + off[1]) / 2;
-                const way = std.math.hypot(f * direct, m) + std.math.hypot((1 - f) * direct, m);
-                if (way < sum) off[0] = m else off[1] = m;
-            }
-            const h = if (random.boolean()) off[0] else -off[0];
-            const p: Point = .{ .x = ends[0].x + along.x * f - along.y / direct * h, .y = ends[0].y + along.y * f + along.x / direct * h };
-            const gx = @round((p.x - s.origin.x) / s.grid);
-            const gy = @round((p.y - s.origin.y) / s.grid);
-            if (gx < 1 or gy < 1 or gx > @as(f64, @floatFromInt(s.w - 2)) or gy > @as(f64, @floatFromInt(s.h - 2))) continue;
-            const layer = random.uintLessThan(u32, @intCast(s.routable.len));
-            const node = layer * s.area + @as(u32, @intFromFloat(gy)) * s.w + @as(u32, @intFromFloat(gx));
-            if (!s.routable[layer] or !r.isOpen(s.trackKind(x.net, .full), x.net, node)) continue;
-            w.detour = .{ .from = @intCast(x.ends[0]), .to = @intCast(x.ends[1]), .past = node };
+    const f = 0.1 + 0.8 * random.float(f64);
+    const sum = x.target * (0.7 + 0.3 * random.float(f64));
+    if (sum <= direct or direct < 1e-6) return null;
+    var off: [2]f64 = .{ 0, sum };
+    for (0..20) |_| {
+        const m = (off[0] + off[1]) / 2;
+        const way = std.math.hypot(f * direct, m) + std.math.hypot((1 - f) * direct, m);
+        if (way < sum) off[0] = m else off[1] = m;
+    }
+    const on: Point = .{ .x = ends[0].x + along.x * f, .y = ends[0].y + along.y * f };
+    const h = if (random.boolean()) off[0] else -off[0];
+    const p: Point = .{ .x = on.x - along.y / direct * h, .y = on.y + along.x / direct * h };
+    const gx = @round((p.x - s.origin.x) / s.grid);
+    const gy = @round((p.y - s.origin.y) / s.grid);
+    if (gx < 1 or gy < 1 or gx > @as(f64, @floatFromInt(s.w - 2)) or gy > @as(f64, @floatFromInt(s.h - 2))) return null;
+    const layer = random.uintLessThan(u32, @intCast(s.routable.len));
+    const node = layer * s.area + @as(u32, @intFromFloat(gy)) * s.w + @as(u32, @intFromFloat(gx));
+    if (x.nets.len == 1) {
+        const o = s.own[s.trackKind(x.nets[0], .full)][node];
+        if (!s.routable[layer] or (o != 0 and o != x.nets[0])) return null;
+    }
+    return .{ .node = node, .at = on, .radius = off[0] };
+}
+/// Routes a net or pair, longer by way of the plan if there is one.
+fn routeBy(t: *Tuner, w: *Router.Worker, x: Unit, plan: ?Plan) !void {
+    const r = t.r;
+    x.ripUp(r);
+    w.detour = null;
+    defer w.detour = null;
+    const p = plan orelse return w.routeUnit(x.nets[0]);
+    if (x.nets.len == 1) {
+        w.detour = .{ .from = @intCast(x.ends[0][0]), .to = @intCast(x.ends[0][1]), .past = p.node };
+        return w.routeUnit(x.nets[0]);
+    }
+    const kind = r.s.pair_kind[r.s.board.nets[x.nets[0]].class];
+    const was = r.strict;
+    r.strict = true;
+    defer r.strict = was;
+    try r.block(kind, p.at, p.radius, true);
+    defer r.block(kind, p.at, p.radius, false) catch unreachable;
+    try w.routeUnit(x.nets[0]);
+}
+/// Finds what a net would run into on its best way through. Returns how many, or null if they
+/// are too many.
+fn blockers(t: *Tuner, w: *Router.Worker, random: std.Random, x: Unit, plan: ?Plan, units: []const Unit, own: usize, out: []usize) !?usize {
+    const r = t.r;
+    const s = r.s;
+    r.strict = false;
+    r.quick = true;
+    const price = r.clash_cost;
+    r.clash_cost = 8 * std.math.pow(f32, 8, random.float(f32));
+    defer {
+        r.strict = true;
+        r.quick = false;
+        r.clash_cost = price;
+        x.ripUp(r);
+    }
+    try t.routeBy(w, x, if (x.nets.len == 1) plan else null);
+    var ways: [2]std.ArrayList(Stroke) = @splat(.empty);
+    defer for (&ways) |*o| o.deinit(r.gpa);
+    for (x.nets, ways[0..x.nets.len]) |net, *o| try r.strokesOf(net, o);
+    var other: std.ArrayList(Stroke) = .empty;
+    defer other.deinit(r.gpa);
+    var n: usize = 0;
+    for (units, 0..) |u, i| {
+        if (i == own) continue;
+        const hit = search: for (u.nets) |net| {
+            const clearance = @max(s.board.classOf(net).clearance, s.board.classOf(x.nets[0]).clearance);
+            try r.strokesOf(net, &other);
+            for (ways[0..x.nets.len]) |list| for (list.items) |p| for (other.items) |q| {
+                if (p.layer != null and q.layer != null and p.layer.? != q.layer.?) continue;
+                if (geom.between(p.pts, q.pts) < p.half + q.half + clearance - 1e-6) break :search true;
+            };
+        } else false;
+        if (!hit) continue;
+        if (n == out.len) return null;
+        out[n] = i;
+        n += 1;
+    }
+    return n;
+}
+/// Routes a net or pair with about the right length and adds bumps. Says whether there is a way.
+fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: *Unit, old: Saved, plan: ?Plan) !bool {
+    const r = t.r;
+    if (!x.aimed) {
+        try t.routeBy(w, x.*, null);
+        if (r.missingIn(x.nets[0]) > 0 or old.cameApart(r)) return false;
+        for (x.nets) |net| try r.occupyOne(net);
+        // It may give way, but not go astray.
+        var length: f64 = 0;
+        for (x.nets) |net| {
+            const n = r.nets[net];
+            length += r.netCost(net, n.links.items, n.wires, n.tuned).length;
         }
-        r.quick = try_nr > 0;
+        return length <= 1.2 * old.length + 2 and r.apartOf(x.nets[0]) <= @max(old.apart, 1);
+    }
+    var best: ?Unit = null;
+    var kept: Saved = undefined;
+    // The direct way comes first for a net that was too long, and last for the others.
+    const direct_at: usize = if (@max(x.length[0], x.length[1]) > x.target + x.within) 0 else 3;
+    for (0..4) |try_nr| {
+        const how = if (try_nr == direct_at) null else (if (try_nr < 2) plan else null) orelse t.planFor(random, x.*);
+        if (try_nr != direct_at and how == null) continue;
+        r.quick = how != null;
         defer r.quick = false;
-        r.ripUpOne(x.net);
-        try w.route(x.net);
-        if (r.nets[x.net].gaps.items.len > 0) {
-            if (try_nr == 0) return null;
+        try t.routeBy(w, x.*, how);
+        if (r.missingIn(x.nets[0]) > 0 or old.cameApart(r)) {
+            if (how == null and direct_at == 0) return false;
             continue;
         }
-        try r.occupyOne(x.net);
-        _ = t.paths.remove(x.net);
-        try t.trace(x.net, x.ends[0], x.ends[1]);
-        const p = t.paths.getPtr(x.net) orelse continue;
-        if (p.changed or p.length < x.target) try t.lengthen(x.net, p, @max(0, x.target - p.length));
-        if (best == null or @abs(p.length - x.target) < @abs(best.? - x.target)) {
-            best = p.length;
-            kept = try .of(t.a, r, x.net);
+        for (x.nets) |net| try r.occupyOne(net);
+        var shortest = std.math.inf(f64);
+        const measured = for (x.nets, x.ends[0..x.nets.len]) |net, ends| {
+            _ = t.paths.remove(net);
+            try t.trace(net, ends[0], ends[1]);
+            shortest = @min(shortest, (t.paths.get(net) orelse break false).length);
+        } else true;
+        if (!measured) continue;
+        if (x.nets.len == 2) {
+            try t.matchPair(x.nets[0..2].*, x.target, x.within);
+        } else {
+            const p = t.paths.getPtr(x.nets[0]).?;
+            if (p.changed or p.length < x.target) try t.lengthen(x.nets[0], p, @max(0, x.target - p.length));
         }
-        if (@abs(p.length - x.target) <= x.within) return p.length;
+        for (x.nets, x.length[0..x.nets.len]) |net, *l| l.* = t.paths.get(net).?.length;
+        if (best == null or x.miss() < best.?.miss()) {
+            best = x.*;
+            kept = try .of(t.a, r, x.nets);
+        }
+        if (x.miss() == 0) return true;
         // Too long even by the shortest way.
-        if (try_nr == 0 and p.length > x.target) return p.length;
+        if (how == null and direct_at == 0 and shortest > x.target) return true;
     }
-    r.ripUpOne(x.net);
-    if (kept) |k| try k.putBack(r, x.net);
-    return best;
+    x.ripUp(r);
+    x.* = best orelse return false;
+    try kept.putBack(r);
+    return true;
 }
 
 /// Brings the two nets of a pair closer to the length of their group, but only as far as both

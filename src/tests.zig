@@ -825,8 +825,8 @@ test "a pair in a group only gets longer as far as both of its nets can" {
     defer arena.deinit();
     const a = arena.allocator();
     // The third net is a lot longer. There is no room beside one track of the pair in the first
-    // case, and plenty in the second.
-    for ([_]bool{ true, false }) |tight| {
+    // case, and plenty in the second. In the third, the pair may also go another way.
+    for ([_]bool{ true, false, true }, [_]f64{ 0, 0, 0.25 }) |tight, share| {
         const source = try std.fmt.allocPrint(a,
             \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
             \\  (gr_rect (start 0 0) (end 60 30) (layer "Edge.Cuts"))
@@ -848,7 +848,7 @@ test "a pair in a group only gets longer as far as both of its nets can" {
         rules.classes = try a.dupe(ar.Rules.Class, &.{.{ .name = "Default", .track = 0.13, .clearance = 0.1, .via = 0.6, .drill = 0.3, .pair_width = 0.13, .pair_gap = 0.17 }});
         rules.patterns = &.{};
         const b = try ar.Board.load(a, source, rules);
-        const config: ar.Config = .{ .match = &.{.{ .nets = &.{"D_*"}, .from = "U1", .to = "U2", .within_mm = 0.5 }} };
+        const config: ar.Config = .{ .fit_share = share, .match = &.{.{ .nets = &.{"D_*"}, .from = "U1", .to = "U2", .within_mm = 0.5 }} };
         var s = try ar.Space.init(a, &b, &config, null);
         defer s.deinit();
         const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
@@ -861,7 +861,8 @@ test "a pair in a group only gets longer as far as both of its nets can" {
         const p = lengthOf(done, "D_P");
         const n = lengthOf(done, "D_N");
         try testing.expect(@abs(p - n) < 0.3);
-        if (tight) try testing.expect(n < 33) else try testing.expect(@min(p, n) > 35);
+        try testing.expectEqual(1, result.coupled);
+        if (tight and share == 0) try testing.expect(n < 33) else try testing.expect(@min(p, n) > 35);
     }
 }
 
