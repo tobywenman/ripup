@@ -1051,3 +1051,35 @@ test "a walled-in pad doesn't make the router search the whole board" {
     // Only set when it had to search everywhere.
     for (r.nets) |n| try testing.expect(!n.reachable);
 }
+
+test "a net without room for bumps goes another way to get the right length" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Fixed tracks on both sides leave no room for bumps, on either layer.
+    const source =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 50 50) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 25) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 0.4 0.4) (layers "F.Cu") (net "A")))
+        \\  (footprint "b" (layer "F.Cu") (at 35 25) (property "Reference" "U5") (pad "1" smd rect (at 0 0) (size 0.4 0.4) (layers "F.Cu") (net "A")))
+        \\  (segment (start 9 24.4) (end 36 24.4) (width 0.2) (layer "F.Cu") (net "B"))
+        \\  (segment (start 9 25.6) (end 36 25.6) (width 0.2) (layer "F.Cu") (net "B")))
+    ;
+    const b = try loadBoard(a, source);
+    for ([_]f64{ 0, 0.25 }) |share| {
+        const config: ar.Config = .{ .fit_share = share, .match = &.{.{ .nets = &.{"A"}, .from = "U1", .to = "U5", .within_mm = 0.1, .length_mm = 38 }} };
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+        defer r.deinit();
+        const result = try r.run();
+        try testing.expectEqual(0, result.missing);
+        try testing.expectEqual(@as(u32, @intFromBool(share > 0)), result.lengths.matched);
+        if (share == 0) continue;
+        var out: std.Io.Writer.Allocating = .init(a);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+        const length = lengthOf(try loadBoard(a, out.written()), "A");
+        // Vias count too.
+        try testing.expect(length > 34 and length < 38.2);
+    }
+}

@@ -94,6 +94,9 @@ pair_apart_mm: f64 = 5,
 match: []const Match = &.{},
 /// Which way round some nets go. Only for nets that are not part of a pair.
 order: []const Order = &.{},
+/// Share of the time to keep for the end, for nets of a `match` group that bumps alone don't give
+/// the right length. They are routed anew then. 0 turns this off.
+fit_share: f64 = 0.25,
 /// Greatest height of the bumps that make tracks longer.
 bump_mm: f64 = 2,
 /// Route nets that the grid is too coarse for on one of half the spacing, before the rest.
@@ -138,7 +141,7 @@ pub fn parse(arena: std.mem.Allocator, source: [:0]const u8, diag: *std.zon.pars
 }
 
 pub fn check(c: Config) !void {
-    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.pair_apart_mm >= 0 and c.bump_mm > 0 and c.batch >= 1 and c.detour_mm >= 0;
+    const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.pair_apart_mm >= 0 and c.bump_mm > 0 and c.batch >= 1 and c.detour_mm >= 0 and c.fit_share >= 0 and c.fit_share <= 1;
     if (!positive or c.attempts == 0 or c.max_rounds == 0) return error.BadConfig;
     for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
     for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;

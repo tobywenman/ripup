@@ -195,8 +195,11 @@ leg, use one `match` group for each two parts.
 },
 ```
 
-After routing, shorter tracks get bumps, up to `bump_mm` high, until they match the longest one. Paths don't change
-otherwise, so it only works where there is room. The output lists nets that are still too short, and those it couldn't measure.
+After routing, shorter tracks get bumps, up to `bump_mm` high, until they match the longest one. In the last part of the time
+(`fit_share`, a quarter by default), nets that still have the wrong length are routed anew, together with some of their
+neighbours: short ones go a longer way round, and long ones get the direct way. This leaves out pairs, nets with a copper area,
+nets that are matched on several legs and those in `order`. The output lists nets that are still too short or too long, and
+those it couldn't measure.
 
 - `pair_skew_mm` is how much the two tracks of a pair may differ. This is on by default; 0 turns it off. Pairs that visit
   several chips are matched leg by leg, and each leg counts in the numbers at the end.
@@ -204,7 +207,7 @@ otherwise, so it only works where there is room. The output lists nets that are 
   `longer_mm` makes the whole group longer than its longest net. `length_mm` gives the length to aim for instead, such as
   that of a clock; nets that are longer already are listed.
   The two nets of a pair in a group only get longer as far as both can.
-- Lengths run from pad to pad, with vias. Their depth comes from the board's stackup, or from its thickness with evenly spaced
+- Lengths run from pad to pad, with vias and with locked tracks on the way, so don't subtract those from `length_mm`. Their depth comes from the board's stackup, or from its thickness with evenly spaced
   layers if it has none.
 
 `ripup info` lists pads that no track can reach. `config/two_layer.zon`, `config/four_layer.zon` and `config/large.zon` are starting points.

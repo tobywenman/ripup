@@ -72,6 +72,9 @@ pub const Stop = struct {
     /// No more clean-up after this.
     until: ?std.Io.Timestamp = null,
     asked: ?*const std.atomic.Value(bool) = null,
+    /// Route nets anew that don't get the right length otherwise, and until when.
+    fit: bool = true,
+    fit_until: ?std.Io.Timestamp = null,
 
     fn past(s: Stop, time: ?std.Io.Timestamp) bool {
         if (s.asked) |a| if (a.load(.monotonic)) return true;
@@ -80,6 +83,9 @@ pub const Stop = struct {
     pub fn negotiation(s: Stop) bool {
         return s.past(s.negotiate_until);
     }
+    pub fn fitting(s: Stop) bool {
+        return !s.fit or s.past(s.fit_until);
+    }
     pub fn cleanup(s: Stop) bool {
         return s.past(s.until);
     }
@@ -87,7 +93,7 @@ pub const Stop = struct {
 
 /// A row of grid points.
 const Spot = struct { index: u32, len: u16, kind: u16 };
-const Net = struct {
+pub const Net = struct {
     links: std.ArrayList(Link) = .empty,
     /// Where this net's tracks and vias keep other nets away.
     spots: std.ArrayList(Spot) = .empty,
@@ -123,7 +129,7 @@ const Open = struct {
 const Queue = std.PriorityQueue(Open, void, Open.order);
 const State = struct { cost: f32, seen: u16, from: u8, size: Size = .full };
 const Label = struct { of: u16, piece: u16 };
-const Bounds = struct {
+pub const Bounds = struct {
     x0: i32,
     y0: i32,
     x1: i32,
@@ -133,7 +139,7 @@ const Bounds = struct {
     fn with(a: Bounds, b: Bounds) Bounds {
         return .{ .x0 = @min(a.x0, b.x0), .y0 = @min(a.y0, b.y0), .x1 = @max(a.x1, b.x1), .y1 = @max(a.y1, b.y1), .layers = a.layers | b.layers };
     }
-    fn overlaps(a: Bounds, b: Bounds) bool {
+    pub fn overlaps(a: Bounds, b: Bounds) bool {
         return a.x0 <= b.x1 and b.x0 <= a.x1 and a.y0 <= b.y1 and b.y0 <= a.y1;
     }
 };
@@ -159,6 +165,8 @@ clash_cost: f32,
 strict: bool = false,
 /// Search fast rather than for the very best path, and give up long searches for a free one.
 quick: bool = false,
+/// Give up on a path that takes long to find.
+hasty: bool = false,
 /// Mend what the negotiation left open.
 repair_after: bool = false,
 show_progress: bool = false,
@@ -199,7 +207,9 @@ pub const Stroke = struct {
 };
 
 /// What a thread needs to route a net while others do the same.
-const Worker = struct {
+/// Terminals of a net, and a place between them.
+pub const Detour = struct { from: u32, to: u32, past: u32 };
+pub const Worker = struct {
     r: *Router,
     arena: std.heap.ArenaAllocator,
     /// Search state per node, valid if `seen` matches `search`.
@@ -212,6 +222,8 @@ const Worker = struct {
     /// Per kind: where the other net of the pair keeps the current one away.
     avoid: [][]bool,
     avoided: std.ArrayList(Spot) = .empty,
+    /// The way between two terminals has to lead past this node.
+    detour: ?Detour = null,
     strokes: std.ArrayList(Stroke) = .empty,
 
     /// Routes a net, or both nets of a pair.
@@ -357,6 +369,57 @@ const Worker = struct {
             try out.append(a, .{ .from = from, .to = to, .link = link });
         }
         return out.items;
+    }
+    /// Joins two terminals by way of a place in between. Returns nothing if that doesn't work.
+    fn routePast(w: *Worker, a: std.mem.Allocator, net: u16, d: Detour) ![]const Hop {
+        const r = w.r;
+        const s = r.s;
+        const n = &r.nets[net];
+        const terms = s.terminals[net];
+        const c = s.board.nets[net].class;
+        const kinds = [_]usize{ s.track_kind[c], s.mid_kind[c], s.neck_kind[c], s.via_kind[c], s.small_kind[c] };
+        const past = [1]u32{d.past};
+        const stops = [3][]const u32{ terms[d.from].nodes, &past, terms[d.to].nodes };
+        const vias = n.vias.items.len;
+        defer {
+            w.forget();
+            n.links.clearRetainingCapacity();
+            n.vias.items.len = vias;
+        }
+        var parts: [2]Link = undefined;
+        for (&parts, stops[0..2], stops[1..]) |*part, from, to| {
+            w.forget();
+            // Neither the other pads nor the first half may offer a shorter way.
+            for (terms, 0..) |t, i| if (i != d.from and i != d.to) for (t.items) |item| for (item.shapes) |shape| for (kinds, 0..) |k, j| {
+                if (std.mem.indexOfScalar(usize, kinds[0..j], k) == null) try w.avoidCopper(k, shape, s.kinds[k].r + s.board.classOf(net).clearance, item.layers);
+            };
+            if (n.links.items.len > 0) {
+                try w.keepAway(net, &kinds);
+                const hub = s.point(d.past);
+                const near = 1.5 * (s.width(net, .full) + s.board.classOf(net).clearance);
+                for (w.avoided.items) |x| if (s.point(x.index).sub(hub).len() <= near) {
+                    w.avoid[x.kind][x.index] = false;
+                };
+            }
+            w.newLabels();
+            var two: [2]Piece = .{ .{ .nodes = .empty, .box = r.bounds(from) }, .{ .nodes = .empty, .box = r.bounds(to) } };
+            for (&two, [2][]const u32{ from, to }, 0..) |*p, nodes, i| {
+                try p.nodes.appendSlice(a, nodes);
+                for (nodes) |node| w.setLabel(node, @intCast(i));
+            }
+            part.* = w.findPath(net, &two, 0, 200_000) catch |e| switch (e) {
+                error.LongSearch => null,
+                else => return e,
+            } orelse return &.{};
+            try w.addLink(n, part.*);
+        }
+        const keep = w.arena.allocator();
+        const out = try a.alloc(Hop, 1);
+        out[0] = .{ .from = d.from, .to = d.to, .link = .{
+            .nodes = try std.mem.concat(keep, u32, &.{ parts[0].nodes, parts[1].nodes[1..] }),
+            .size = try std.mem.concat(keep, Size, &.{ parts[0].size, parts[1].size[1..] }),
+        } };
+        return out;
     }
     fn addLink(w: *Worker, n: *Net, link: Link) !void {
         const area = w.r.s.area;
@@ -645,14 +708,14 @@ const Worker = struct {
     }
 
     /// Joins all copper of one net. The net must have been ripped up.
-    fn route(w: *Worker, net: u16) !void {
+    pub fn route(w: *Worker, net: u16) !void {
         const r = w.r;
         var temp: std.heap.ArenaAllocator = .init(r.gpa);
         defer temp.deinit();
         const a = temp.allocator();
         const n = &r.nets[net];
 
-        const hops = if (r.s.orders[net].stops.len > 0 and n.pour == null and n.wires.len == 0) try w.routeInOrder(a, net) else &.{};
+        const hops = if (w.detour) |d| try w.routePast(a, net, d) else if (r.s.orders[net].stops.len > 0 and n.pour == null and n.wires.len == 0) try w.routeInOrder(a, net) else &.{};
         var pieces: std.ArrayList(Piece) = .empty;
         w.newLabels();
         for (r.s.terminals[net]) |t| {
@@ -679,6 +742,7 @@ const Worker = struct {
 
         var left = pieces.items.len;
         var current: usize = 0;
+        if (w.detour != null) for (hops) |h| try w.addLink(n, h.link.?);
         for (hops) |h| {
             const one = w.labelOf(r.s.terminals[net][h.from].nodes[0]).?;
             const two = w.labelOf(r.s.terminals[net][h.to].nodes[0]).?;
@@ -697,7 +761,7 @@ const Worker = struct {
             }
             left -= 1;
             const found = w.findPath(net, pieces.items, @intCast(current), if ((r.strict and n.pour == null) or w.avoided.items.len > 0) 200_000 else if (n.pour == null and !n.reachable) 1_000_000 else std.math.maxInt(usize)) catch |e| switch (e) {
-                error.LongSearch => if (n.wires.len > 0 or (r.quick and r.strict)) null else if (try w.shutIn(a, net, pieces.items)) |p| {
+                error.LongSearch => if (n.wires.len > 0 or r.hasty or (r.quick and r.strict)) null else if (try w.shutIn(a, net, pieces.items)) |p| {
                     try n.gaps.append(w.arena.allocator(), pieces.items[p].nodes.items[0]);
                     for (pieces.items[p].nodes.items) |node| w.label[node].of = 0;
                     pieces.items[p].nodes = .empty;
@@ -1159,7 +1223,7 @@ fn batchSize(r: *Router, count: usize) usize {
 }
 
 /// Copies the links in use to one place and frees all others.
-fn tidy(r: *Router) !void {
+pub fn tidy(r: *Router) !void {
     var arena: std.heap.ArenaAllocator = .init(r.gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -1173,7 +1237,7 @@ fn tidy(r: *Router) !void {
     r.kept = arena;
     for (r.workers) |*w| _ = w.arena.reset(.free_all);
 }
-fn copyLinks(a: std.mem.Allocator, links: []const Link) ![]Link {
+pub fn copyLinks(a: std.mem.Allocator, links: []const Link) ![]Link {
     const out = try a.dupe(Link, links);
     for (out) |*l| l.* = .{ .nodes = try a.dupe(u32, l.nodes), .size = try a.dupe(Size, l.size) };
     return out;
@@ -1380,7 +1444,10 @@ fn tune(r: *Router, best: *Result, pours: []const u16) !void {
         n.routed = true;
         try r.occupyOne(@intCast(i));
     }
+    const quick = r.quick;
     const report = try Tuner.run(r, r.arena);
+    r.quick = quick;
+    r.hasty = false;
     // The bumps may have cut the pours up in new places.
     try r.reroute(pours, false, 1, null);
     const rounds = best.rounds;
@@ -1392,7 +1459,7 @@ fn tune(r: *Router, best: *Result, pours: []const u16) !void {
 }
 
 /// Can the net have copper there at all, and now if clashes are forbidden?
-fn isOpen(r: *Router, kind: usize, net: u16, i: u32) bool {
+pub fn isOpen(r: *Router, kind: usize, net: u16, i: u32) bool {
     const o = r.s.own[kind][i];
     return (o == 0 or o == net) and !(r.strict and r.users[kind][i] > 0);
 }
@@ -1778,7 +1845,7 @@ pub fn freeOne(r: *Router, net: u16) void {
     n.spots.clearRetainingCapacity();
     if (r.nearby) |*x| x.remove(net);
 }
-fn ripUpOne(r: *Router, net: u16) void {
+pub fn ripUpOne(r: *Router, net: u16) void {
     r.freeOne(net);
     const n = &r.nets[net];
     n.tuned = null;
@@ -1919,7 +1986,7 @@ const Piece = struct { nodes: std.ArrayList(u32), box: Bounds };
 
 const Width = struct { kind: usize, size: Size, own: []const u16, users: []const u8, history: []const u16, factor: f32 };
 
-fn middle(r: *Router, nodes: []const u32) Point {
+pub fn middle(r: *Router, nodes: []const u32) Point {
     const b = r.bounds(nodes);
     const p = r.s.point(@as(u32, @intCast(b.y0)) * r.s.w + @as(u32, @intCast(b.x0)));
     return .{ .x = p.x + @as(f64, @floatFromInt(b.x1 - b.x0)) * r.s.grid / 2, .y = p.y + @as(f64, @floatFromInt(b.y1 - b.y0)) * r.s.grid / 2 };

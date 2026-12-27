@@ -1,5 +1,6 @@
 //! Makes tracks longer until the ones that belong together have the same length. This is the
-//! last step: the paths stay as they are, apart from bumps where there is room for them.
+//! last step: the paths stay as they are, apart from bumps where there is room for them. Only nets
+//! that still have the wrong length are routed anew.
 const std = @import("std");
 const geom = @import("geom.zig");
 const Rules = @import("Rules.zig");
@@ -32,12 +33,16 @@ const Path = struct {
     lengthened: bool = false,
 };
 
+/// The length that a net should have between two of its terminals.
+const Aim = struct { net: u16, ends: [2]usize, target: f64, within: f64, length: f64 };
+
 r: *Router,
 a: std.mem.Allocator,
 paths: std.AutoHashMapUnmanaged(u16, Path) = .empty,
 report: Report = .{},
 misses: std.ArrayList(Report.Miss) = .empty,
 unmeasured: std.ArrayList(u16) = .empty,
+aims: std.ArrayList(Aim) = .empty,
 /// Between which terminals the path of a net was measured.
 measured: std.AutoHashMapUnmanaged(u16, [2]usize) = .empty,
 
@@ -75,6 +80,7 @@ pub fn run(r: *Router, a: std.mem.Allocator) !Report {
         }
         try t.match(group.items, m.within_mm, m.longer_mm, m.length_mm);
     }
+    try t.fit();
     // Pairs come last, as they have to match more closely than groups.
     if (s.config.pair_skew_mm > 0) for (r.nets) |n| if (n.unit.len == 2) {
         const legs = try r.workers[0].legs(a, n.unit);
@@ -131,12 +137,201 @@ fn match(t: *Tuner, nets: []const u16, within: f64, longer: ?f64, exact: ?f64) !
         const short = target - p.length;
         if (group) {
             t.report.compared += 1;
+            if (mate == 0) if (t.measured.get(net)) |ends| try t.aims.append(t.a, .{ .net = net, .ends = ends, .target = target, .within = within, .length = p.length });
             if (@abs(short) <= within + 1e-6) t.report.matched += 1 else try t.misses.append(t.a, .{ .net = net, .short_by = short });
         } else if (short > worst.short_by) worst = .{ .net = net, .short_by = short };
     }
     if (group) return;
     t.report.compared += 1;
     if (worst.short_by <= within + 1e-6) t.report.matched += 1 else try t.misses.append(t.a, worst);
+}
+
+/// Nets that `fit` takes out in one try.
+const most_at_once = 5;
+fn missBy(x: Aim) f64 {
+    return @max(0, @abs(x.target - x.length) - x.within);
+}
+/// Routes nets anew that bumps alone don't give the right length, together with some of their
+/// neighbours. Changes stay if the lengths are better in all and nothing opens.
+fn fit(t: *Tuner) !void {
+    const r = t.r;
+    const s = r.s;
+    const w = &r.workers[0];
+    if (s.config.fit_share == 0) return;
+    if (r.stop) |stop| if (stop.fitting()) return;
+    // A net that has to match on several legs would lose one for the other.
+    var list: std.ArrayList(Aim) = .empty;
+    for (t.aims.items) |x| {
+        var n: u32 = 0;
+        for (t.aims.items) |y| n += @intFromBool(x.net == y.net);
+        if (n == 1 and r.nets[x.net].pour == null and r.nets[x.net].gaps.items.len == 0 and s.orders[x.net].stops.len == 0) try list.append(t.a, x);
+    }
+    const aims = list.items;
+    var total: f64 = 0;
+    for (aims) |x| total += missBy(x);
+    if (total == 0) return;
+    const first = total;
+    const a = t.a;
+    // Pairs still need what was measured before.
+    const paths = t.paths;
+    const measured = t.measured;
+    defer {
+        t.a = a;
+        t.paths = paths;
+        t.measured = measured;
+    }
+    var temp: std.heap.ArenaAllocator = .init(r.gpa);
+    defer temp.deinit();
+    t.a = temp.allocator();
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    r.strict = true;
+    r.hasty = true;
+    var tries: u32 = 0;
+    var idle: u32 = 0;
+    while (total > 0 and idle < 20 * aims.len) : (tries += 1) {
+        if (r.stop) |stop| if (stop.fitting()) break;
+        if (tries % 50 == 49) try r.tidy();
+        idle += 1;
+        t.paths = .empty;
+        t.measured = .empty;
+        _ = temp.reset(.retain_capacity);
+
+        // One with the wrong length, and some that are in its way.
+        var some: [most_at_once]usize = undefined;
+        some[0] = while (true) {
+            const i = random.uintLessThan(usize, aims.len);
+            if (missBy(aims[i]) > 0) break i;
+        };
+        var count: usize = 1;
+        const more = random.uintLessThan(usize, most_at_once);
+        for (0..12) |_| {
+            if (count > more) break;
+            const i = random.uintLessThan(usize, aims.len);
+            if (std.mem.indexOfScalar(usize, some[0..count], i) != null or !r.nets[aims[i].net].box.overlaps(r.nets[aims[some[0]].net].box)) continue;
+            some[count] = i;
+            count += 1;
+        }
+        const mine = some[0..count];
+        var before: f64 = 0;
+        var olds: [most_at_once]Saved = undefined;
+        for (mine, olds[0..count]) |i, *o| {
+            before += missBy(aims[i]);
+            o.* = try .of(t.a, r, aims[i].net);
+            r.ripUpOne(aims[i].net);
+        }
+        var after: f64 = 0;
+        var lengths: [most_at_once]f64 = undefined;
+        const ok = for (mine, lengths[0..count]) |i, *length| {
+            length.* = try t.aimed(w, random, aims[i]) orelse break false;
+            var x = aims[i];
+            x.length = length.*;
+            after += missBy(x);
+            if (after >= before - 1e-3) break false;
+        } else true;
+        if (!ok) {
+            for (mine) |i| r.ripUpOne(aims[i].net);
+            for (mine, olds[0..count]) |i, o| try o.putBack(r, aims[i].net);
+            continue;
+        }
+        for (mine, lengths[0..count]) |i, length| {
+            aims[i].length = length;
+            const n = &r.nets[aims[i].net];
+            if (n.tuned) |x| n.tuned = try a.dupe(Stroke, x);
+        }
+        total = 0;
+        for (aims) |x| total += missBy(x);
+        idle = 0;
+    }
+    try r.tidy();
+    if (s.config.progress) std.debug.print("  lengths: {d} tries, {d:.1} mm wrong in all instead of {d:.1}\n", .{ tries, total, first });
+
+    for (aims) |x| {
+        const k = for (t.misses.items, 0..) |m, k| {
+            if (m.net == x.net) break k;
+        } else null;
+        if (k) |i| {
+            _ = t.misses.orderedRemove(i);
+        } else t.report.matched -= 1;
+        if (missBy(x) <= 1e-6) t.report.matched += 1 else try t.misses.append(a, .{ .net = x.net, .short_by = x.target - x.length });
+    }
+}
+const Saved = struct {
+    links: []const Router.Link,
+    wires: @FieldType(Router.Net, "wires"),
+    tuned: ?[]const Stroke,
+
+    fn of(a: std.mem.Allocator, r: *Router, net: u16) !Saved {
+        const n = r.nets[net];
+        return .{ .links = try Router.copyLinks(a, n.links.items), .wires = n.wires, .tuned = n.tuned };
+    }
+    fn putBack(o: Saved, r: *Router, net: u16) !void {
+        const n = &r.nets[net];
+        n.links = .fromOwnedSlice(try Router.copyLinks(r.workers[0].arena.allocator(), o.links));
+        n.wires = o.wires;
+        n.tuned = o.tuned;
+        n.routed = true;
+        try r.occupyOne(net);
+    }
+};
+/// Routes a net with about the right length and adds bumps. Returns the length, or null if
+/// there is no way.
+fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: Aim) !?f64 {
+    const r = t.r;
+    const s = r.s;
+    const ends = [2]Point{ r.middle(s.terminals[x.net][x.ends[0]].nodes), r.middle(s.terminals[x.net][x.ends[1]].nodes) };
+    const along = ends[1].sub(ends[0]);
+    const direct = along.len();
+    var best: ?f64 = null;
+    var kept: ?Saved = null;
+    for (0..4) |try_nr| {
+        w.detour = null;
+        defer w.detour = null;
+        if (try_nr > 0) {
+            // A place from which both ends together are about the right length away.
+            const f = 0.1 + 0.8 * random.float(f64);
+            const sum = x.target * (0.7 + 0.3 * random.float(f64));
+            if (sum <= direct or direct < 1e-6) break;
+            var off: [2]f64 = .{ 0, sum };
+            for (0..20) |_| {
+                const m = (off[0] + off[1]) / 2;
+                const way = std.math.hypot(f * direct, m) + std.math.hypot((1 - f) * direct, m);
+                if (way < sum) off[0] = m else off[1] = m;
+            }
+            const h = if (random.boolean()) off[0] else -off[0];
+            const p: Point = .{ .x = ends[0].x + along.x * f - along.y / direct * h, .y = ends[0].y + along.y * f + along.x / direct * h };
+            const gx = @round((p.x - s.origin.x) / s.grid);
+            const gy = @round((p.y - s.origin.y) / s.grid);
+            if (gx < 1 or gy < 1 or gx > @as(f64, @floatFromInt(s.w - 2)) or gy > @as(f64, @floatFromInt(s.h - 2))) continue;
+            const layer = random.uintLessThan(u32, @intCast(s.routable.len));
+            const node = layer * s.area + @as(u32, @intFromFloat(gy)) * s.w + @as(u32, @intFromFloat(gx));
+            if (!s.routable[layer] or !r.isOpen(s.trackKind(x.net, .full), x.net, node)) continue;
+            w.detour = .{ .from = @intCast(x.ends[0]), .to = @intCast(x.ends[1]), .past = node };
+        }
+        r.quick = try_nr > 0;
+        defer r.quick = false;
+        r.ripUpOne(x.net);
+        try w.route(x.net);
+        if (r.nets[x.net].gaps.items.len > 0) {
+            if (try_nr == 0) return null;
+            continue;
+        }
+        try r.occupyOne(x.net);
+        _ = t.paths.remove(x.net);
+        try t.trace(x.net, x.ends[0], x.ends[1]);
+        const p = t.paths.getPtr(x.net) orelse continue;
+        if (p.changed or p.length < x.target) try t.lengthen(x.net, p, @max(0, x.target - p.length));
+        if (best == null or @abs(p.length - x.target) < @abs(best.? - x.target)) {
+            best = p.length;
+            kept = try .of(t.a, r, x.net);
+        }
+        if (@abs(p.length - x.target) <= x.within) return p.length;
+        // Too long even by the shortest way.
+        if (try_nr == 0 and p.length > x.target) return p.length;
+    }
+    r.ripUpOne(x.net);
+    if (kept) |k| try k.putBack(r, x.net);
+    return best;
 }
 
 /// Brings the two nets of a pair closer to the length of their group, but only as far as both

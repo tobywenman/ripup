@@ -107,10 +107,12 @@ pub fn main(init: std.process.Init) !u8 {
     const all_threads = if (config.threads == 0) cpus else config.threads;
 
     const movable = config.movable.len > 0;
-    const run: Run = .{ .io = io, .arena = arena, .rules = rules, .config = &config, .threads = all_threads, .began = began, .path = args[3] };
+    // Lengths come last, as everything else has to be in place for that.
+    const fit = config.match.len > 0 and config.fit_share > 0;
+    var run: Run = .{ .io = io, .arena = arena, .rules = rules, .config = &config, .threads = all_threads, .began = began, .path = args[3], .total = config.time_limit_s * (1 - if (fit) config.fit_share else 0) };
     // The rest goes to making room for what is missing and to moving parts, and a twentieth to
     // routing the result.
-    var best = run.route(&board, &space, if (old) |*o| o else null, config.time_limit_s * @as(f64, if (!movable and config.repair_passes == 0) 1 else if (old != null) 0.2 else 0.6)) catch |e| return fail("routing failed: {t}\n", .{e});
+    var best = run.route(&board, &space, if (old) |*o| o else null, run.total * @as(f64, if (!movable and config.repair_passes == 0) 1 else if (old != null) 0.2 else 0.6)) catch |e| return fail("routing failed: {t}\n", .{e});
     var moves: []const ar.Placer.Moved = &.{};
     var final_source: []const u8 = source;
     if ((best.missing > 0 and movable) or config.repair_passes > 0) {
@@ -119,6 +121,13 @@ pub fn main(init: std.process.Init) !u8 {
             moves = after.moves;
             final_source = after.source;
         }
+    }
+    if (fit and best.lengths.misses.len > 0) {
+        run.total = config.time_limit_s;
+        run.fit = true;
+        var routed: Io.Writer.Allocating = .init(arena);
+        try ar.output.write(&routed.writer, &space, best.links, best.wires, best.tuned);
+        if (try run.again(final_source, routed.written(), &board, &space, best.missing)) |x| best = x;
     }
 
     var out: Io.Writer.Allocating = .init(arena);
@@ -173,6 +182,10 @@ const Run = struct {
     began: Io.Timestamp,
     /// The result goes here.
     path: []const u8,
+    /// Seconds for all steps but the last, or all of them. 0 is no limit.
+    total: f64,
+    /// Is this the last step?
+    fit: bool = false,
 
     /// Routes a board. `board` and `space` change if some nets need a finer grid.
     fn route(r: Run, board: *ar.Board, space: *ar.Space, old: ?*const ar.Board, seconds: f64) !ar.Router.Result {
@@ -197,6 +210,12 @@ const Run = struct {
 
         const count = @min(config.attempts, r.threads);
         var team: Team = .{ .space = space, .resumed = if (resumed) |*x| x else null, .io = io, .threads = r.threads / count, .stop = stopAt(io, began, seconds) };
+        if (r.fit) {
+            team.stop.fit = true;
+            team.stop.fit_until = team.stop.until;
+            // What is still missing was tried before, so most of this is for the lengths.
+            if (team.stop.until) |*until| until.* = Io.Clock.awake.now(io).addDuration(.{ .nanoseconds = @intFromFloat(0.1 * config.fit_share * config.time_limit_s * std.time.ns_per_s) });
+        }
         const threads = try arena.alloc(std.Thread, count);
         for (threads) |*t| t.* = try std.Thread.spawn(.{}, Team.work, .{&team});
         for (threads) |t| t.join();
@@ -206,7 +225,7 @@ const Run = struct {
     /// Makes room and moves parts to close what is missing, and routes the result once more. Returns null,
     /// with everything as it was, if that doesn't help.
     fn moveParts(r: Run, source: []const u8, board: *ar.Board, space: *ar.Space, best: ar.Router.Result) !?struct { best: ar.Router.Result, moves: []const ar.Placer.Moved, source: []const u8 } {
-        const total = r.config.time_limit_s;
+        const total = r.total;
         var out: Io.Writer.Allocating = .init(r.arena);
         try ar.output.write(&out.writer, space, best.links, best.wires, best.tuned);
         // What there is so far, in case a later step runs out of memory.
@@ -222,13 +241,20 @@ const Run = struct {
         if (found.shortened > 0) std.debug.print("{d} times a net got rid of a long detour\n", .{found.shortened});
         if (found.state.missing > best.missing or (found.state.missing == best.missing and found.shortened == 0)) return null;
         try Io.Dir.cwd().writeFile(r.io, .{ .sub_path = r.path, .data = found.state.routed });
-        const old = try ar.Board.load(r.arena, found.state.routed, r.rules);
+        const after = try r.again(found.state.source, found.state.routed, board, space, if (found.shortened > 0) best.missing else best.missing - 1) orelse return null;
+        return .{ .best = after, .moves = found.moves, .source = found.state.source };
+    }
+
+    /// Routes a result once more. Returns null, with everything as it was, if more than `most`
+    /// connections are missing then.
+    fn again(r: Run, source: []const u8, routed: []const u8, board: *ar.Board, space: *ar.Space, most: usize) !?ar.Router.Result {
+        const old = try ar.Board.load(r.arena, routed, r.rules);
         const new_space = try r.arena.create(ar.Space);
         const kept_board = try r.arena.create(ar.Board);
-        kept_board.* = try ar.Board.load(r.arena, found.state.source, r.rules);
+        kept_board.* = try ar.Board.load(r.arena, source, r.rules);
         new_space.* = try ar.Space.initShifted(r.arena, kept_board, r.config, space.shift);
-        const after = try r.route(kept_board, new_space, &old, total);
-        if (after.missing > best.missing or (after.missing == best.missing and found.shortened == 0)) {
+        const after = try r.route(kept_board, new_space, &old, r.total);
+        if (after.missing > most) {
             new_space.deinit();
             return null;
         }
@@ -236,16 +262,17 @@ const Run = struct {
         space.* = new_space.*;
         board.* = kept_board.*;
         space.board = board;
-        return .{ .best = after, .moves = found.moves, .source = found.state.source };
+        return after;
     }
 };
 
 /// Leaves the last fifth of the time for untangling what still clashes.
 fn stopAt(io: Io, began: Io.Timestamp, seconds: f64) ar.Router.Stop {
-    if (seconds == 0) return .{ .io = io, .asked = &asked };
+    if (seconds == 0) return .{ .io = io, .asked = &asked, .fit = false };
     return .{
         .io = io,
         .asked = &asked,
+        .fit = false,
         .negotiate_until = began.addDuration(.{ .nanoseconds = @intFromFloat(seconds * 0.8 * std.time.ns_per_s) }),
         .until = began.addDuration(.{ .nanoseconds = @intFromFloat(seconds * std.time.ns_per_s) }),
     };
