@@ -1081,7 +1081,7 @@ test "nets are matched by the time to the chips" {
     }
     // Typing errors don't go unnoticed.
     config.pad_delays = &.{.{ .pad = "U1.9", .ps = 40 }};
-    try testing.expectError(error.UnknownPad, ar.Space.init(a, &b, &config, null));
+    try testing.expectError(error.UnknownPad, ar.Space.checkNames(&b, &config));
     config.match = &.{.{ .nets = &.{"A*"}, .length_mm = 50 }};
     try testing.expectError(error.BadConfig, config.check());
 }

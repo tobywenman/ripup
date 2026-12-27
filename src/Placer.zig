@@ -129,11 +129,11 @@ const Trial = struct {
     net: u16,
     arena: std.heap.ArenaAllocator,
     state: ?State = null,
-    failed: bool = false,
+    failed: ?anyerror = null,
 
     fn work(t: *Trial, p: *Placer, m: *const Mover, before: *const Board) void {
-        t.state = p.attempt(t, m, before) catch blk: {
-            t.failed = true;
+        t.state = p.attempt(t, m, before) catch |e| blk: {
+            t.failed = e;
             break :blk null;
         };
     }
@@ -231,7 +231,7 @@ fn step(p: *Placer) !bool {
         for (batch[1..], threads[1..batch.len]) |*t, thread| if (thread) |x| x.join() else t.work(p, &m, &before);
         var best: ?*Trial = null;
         for (batch) |*t| {
-            if (t.failed) return error.OutOfMemory;
+            if (t.failed) |e| return e;
             if (t.state) |s| if (s.missing < p.state.missing and (best == null or s.missing < best.?.state.?.missing) and !try p.splitsPair(t.arena.allocator(), s)) {
                 best = t;
             };
@@ -441,7 +441,8 @@ const Crew = struct {
     looks: []const *Look,
     next: std.atomic.Value(usize) = .init(0),
     found: std.atomic.Value(bool) = .init(false),
-    failed: std.atomic.Value(bool) = .init(false),
+    /// The number of an error, or 0.
+    failed: std.atomic.Value(u16) = .init(0),
 
     fn work(c: *Crew) void {
         while (!c.found.load(.monotonic) and !c.p.stopped()) {
@@ -449,8 +450,8 @@ const Crew = struct {
             if (i >= c.looks.len) return;
             const x = c.looks[i];
             if (x.outcome != .waiting) continue;
-            c.p.look(c.l, x) catch {
-                c.failed.store(true, .monotonic);
+            c.p.look(c.l, x) catch |e| {
+                c.failed.store(@intFromError(e), .monotonic);
                 return;
             };
             if (x.outcome == .better) c.found.store(true, .monotonic);
@@ -526,7 +527,8 @@ const Knots = struct {
     count: std.atomic.Value(usize) = .init(0),
     next: std.atomic.Value(usize) = .init(0),
     found: std.atomic.Value(bool) = .init(false),
-    failed: std.atomic.Value(bool) = .init(false),
+    /// The number of an error, or 0.
+    failed: std.atomic.Value(u16) = .init(0),
 
     fn run(k: *Knots) !void {
         var threads: [16]?std.Thread = @splat(null);
@@ -534,14 +536,14 @@ const Knots = struct {
         k.work();
         for (threads) |t| if (t) |x| x.join();
         k.p.tries += k.count.load(.monotonic);
-        if (k.failed.load(.monotonic)) return error.OutOfMemory;
+        if (k.failed.load(.monotonic) != 0) return @errorFromInt(k.failed.load(.monotonic));
     }
     fn work(k: *Knots) void {
         while (!k.found.load(.monotonic) and !k.p.stopped()) {
             const i = k.next.fetchAdd(1, .monotonic);
             if (i >= k.all.len) return;
-            k.one(&k.all[i]) catch {
-                k.failed.store(true, .monotonic);
+            k.one(&k.all[i]) catch |e| {
+                k.failed.store(@intFromError(e), .monotonic);
                 return;
             };
             _ = k.count.fetchAdd(1, .monotonic);
@@ -891,7 +893,7 @@ fn lookAt(p: *Placer, l: *const Local, looks: []const *Look) !bool {
         for (threads[1..at_once]) |*t| t.* = std.Thread.spawn(.{}, Crew.work, .{&crew}) catch null;
         crew.work();
         for (threads) |t| if (t) |x| x.join();
-        if (crew.failed.load(.monotonic)) return error.OutOfMemory;
+        if (crew.failed.load(.monotonic) != 0) return @errorFromInt(crew.failed.load(.monotonic));
         var left = false;
         // The first counts, so that the outcome doesn't depend on thread timing.
         for (looks) |x| {

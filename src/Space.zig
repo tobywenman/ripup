@@ -115,6 +115,19 @@ pub fn bestShift(arena: std.mem.Allocator, board: *const Board, config: *const C
 pub fn initShifted(arena: std.mem.Allocator, board: *const Board, config: *const Config, shift: Point) !Space {
     return build(arena, board, config, null, null, shift, false);
 }
+/// Finds typing errors in the names of nets and pads. Only for whole boards, as a window lacks most.
+pub fn checkNames(board: *const Board, config: *const Config) !void {
+    for (config.match) |m| for (m.offsets) |o| {
+        for (board.nets) |n| {
+            if (std.mem.eql(u8, n.name, o.net)) break;
+        } else return error.UnknownNet;
+    };
+    for (config.pad_delays) |d| {
+        for (board.items) |x| {
+            if (x.isPad(d.pad)) break;
+        } else return error.UnknownPad;
+    }
+}
 
 /// Just a part of the board, for nets that lie within it. Grid points are where they would be
 /// for the whole board.
@@ -165,16 +178,6 @@ fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, o
         for (board.layers) |l| {
             if (std.mem.eql(u8, c.name, l.name)) break;
         } else return error.UnknownLayer;
-    }
-    for (config.match) |m| for (m.offsets) |o| {
-        for (board.nets) |n| {
-            if (std.mem.eql(u8, n.name, o.net)) break;
-        } else return error.UnknownNet;
-    };
-    for (config.pad_delays) |d| {
-        for (board.items) |x| {
-            if (x.isPad(d.pad)) break;
-        } else return error.UnknownPad;
     }
     const pace = try arena.alloc(f64, layers);
     @memset(pace, 1);
