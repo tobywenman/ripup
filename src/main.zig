@@ -84,6 +84,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     ar.Space.checkNames(&board, &config) catch |e| return fail("cannot use the settings: {t}\n", .{e});
+    if (config.match.len > 0 and command == .route and !ar.Board.hasStackup(board.root))
+        std.debug.print("the board has no stackup, so vias are measured as if all layers were evenly spaced\n", .{});
     const began = Io.Clock.awake.now(io);
     var space = ar.Space.init(arena, &board, &config, null) catch |e| return fail("cannot set up the grid: {t}\n", .{e});
     var connections: usize = 0;

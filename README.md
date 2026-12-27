@@ -200,7 +200,7 @@ After routing, shorter tracks get bumps, up to `bump_mm` high, until they match 
 round, and long ones get the direct way. Others in their way are routed anew too, and may end up to a fifth longer if no length
 was asked for them. A change stays if the lengths are better in all and nothing opens. With equal lengths, pairs that run side by side win. This leaves out nets with a copper area,
 nets that are matched on several legs and those in `order`. On crowded boards it needs time, so raise `fit_share` when you
-resume a finished board. The output lists nets that are still too short or too long, and
+resume a finished board. It also helps to route the pairs alone first, lock them, and then route the rest around them. The output lists nets that are still too short or too long, and
 those it couldn't measure.
 
 - `pair_skew_mm` is how much the two tracks of a pair may differ. This is on by default; 0 turns it off. Pairs that visit

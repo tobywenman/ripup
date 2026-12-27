@@ -454,6 +454,10 @@ pub fn load(arena: std.mem.Allocator, source: []const u8, rules: Rules) !Board {
         .depths = try layerDepths(arena, root, l.layers.items),
     };
 }
+/// Without one, nobody knows how deep the layers are.
+pub fn hasStackup(root: Node) bool {
+    return (root.child("setup") orelse return false).child("stackup") != null;
+}
 
 /// From the stackup if the board has one. Otherwise the layers are taken to be evenly spaced.
 fn layerDepths(arena: std.mem.Allocator, root: Node, layers: []const Layer) ![]const f64 {
