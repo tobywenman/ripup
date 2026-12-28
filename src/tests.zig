@@ -329,7 +329,14 @@ test "neither half of a pair shuts the other in" {
     defer s.deinit();
     const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
     defer r.deinit();
-    try testing.expectEqual(0, (try r.run()).missing);
+    const result = try r.run();
+    try testing.expectEqual(0, result.missing);
+    // Both have to go round the outside.
+    try testing.expectEqual(0, (try ar.Router.longWays(a, &s, result, 10)).len);
+    const far = try ar.Router.longWays(a, &s, result, 1.5);
+    try testing.expect(far.len > 0);
+    try testing.expect(far[0].length > 1.5 * far[0].straight);
+    try testing.expectApproxEqAbs(14.5, far[0].straight, 0.3);
 }
 
 /// Length of a net that has a pad at each end and no branches, vias included.

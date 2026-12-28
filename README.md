@@ -134,6 +134,9 @@ area are left alone, and so are nets that were made longer to match others.
 A pair stays open rather than being connected with track lengths that differ by more than `pair_apart_mm` (5 by default, 0 for no
 limit). Finished pairs beyond that, for example from an earlier result, are listed at the end of the output.
 
+Nets whose tracks are more than three times as long as straight lines between their pads would be are listed at the end as
+"long way round". If a fast net is among them, route it before the nets that are in its way.
+
 ### Moving parts
 
 ```zig

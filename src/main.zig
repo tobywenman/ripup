@@ -145,6 +145,8 @@ pub fn main(init: std.process.Init) !u8 {
     for (moves) |m| std.debug.print("  moved {s} from {d}, {d} to {d}, {d}, rotation still {d}\n", .{ m.ref, round(m.from.x), round(m.from.y), round(m.to.x), round(m.to.y), m.angle });
     if (best.pairs > 0) std.debug.print("{d} of {d} differential pairs run side by side, for {d:.0}% of the length of all pairs\n", .{ best.coupled, best.pairs, best.coupled_share * 100 });
     for (best.apart) |x| std.debug.print("  pair too far apart: {s} and {s} differ by {d:.1} mm of track\n", .{ board.nets[x.net].name, board.nets[x.mate].name, x.by });
+    for (try ar.Router.longWays(arena, &space, best, 3)) |x|
+        std.debug.print("  long way round: {s} has {d:.0} mm of track, straight lines would take {d:.0}\n", .{ board.nets[x.net].name, x.length, x.straight });
     if (best.lengths.compared > 0) std.debug.print("{d} of {d} nets and pairs to match have the right length\n", .{ best.lengths.matched, best.lengths.compared });
     for (best.lengths.unmeasured) |net| std.debug.print("  length not compared: {s}\n", .{board.nets[net].name});
     const by_time = best.lengths.ps_per_mm > 0;

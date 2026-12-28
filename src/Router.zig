@@ -34,6 +34,7 @@ pub const Link = struct {
     }
 };
 pub const Apart = struct { net: u16, mate: u16, by: f64 };
+pub const LongWay = struct { net: u16, length: f64, straight: f64 };
 pub const Result = struct {
     links: []const []const Link,
     /// Per net: its half of each stretch where a differential pair runs side by side.
@@ -1795,6 +1796,55 @@ fn result(r: *Router, rounds: u32) !Result {
     out.apart = far.items;
     if (in_pairs > 0) out.coupled_share = side_by_side / in_pairs;
     return out;
+}
+
+/// Nets with new tracks over `times` as long as straight lines between their pads would be, the
+/// longest way round first.
+pub fn longWays(a: std.mem.Allocator, s: *const Space, done: Result, times: f64) ![]const LongWay {
+    const min_mm = 30;
+    var out: std.ArrayList(LongWay) = .empty;
+    for (s.terminals, done.links, done.wires, done.tuned, 0..) |terms, links, wires, tuned, net| {
+        var length: f64 = 0;
+        if (tuned) |strokes| {
+            for (strokes) |x| length += x.pts[0].sub(x.pts[1]).len();
+        } else {
+            for (wires) |x| for (x.pts[0 .. x.pts.len - 1], x.pts[1..]) |p, q| {
+                length += p.sub(q).len();
+            };
+            for (links) |l| for (l.nodes[0 .. l.nodes.len - 1], l.nodes[1..]) |p, q| {
+                length += s.point(p).sub(s.point(q)).len();
+            };
+        }
+        if (length < min_mm or terms.len < 2) continue;
+        // Join the closest terminal until all are joined.
+        const left = try a.alloc(f64, terms.len);
+        @memset(left, std.math.inf(f64));
+        var at: usize = 0;
+        var straight: f64 = 0;
+        for (1..terms.len) |_| {
+            left[at] = -1;
+            var next: usize = 0;
+            var best = std.math.inf(f64);
+            for (terms, left, 0..) |t, *d, k| {
+                if (d.* < 0 or t.nodes.len == 0 or terms[at].nodes.len == 0) continue;
+                d.* = @min(d.*, s.point(t.nodes[t.nodes.len / 2]).sub(s.point(terms[at].nodes[terms[at].nodes.len / 2])).len());
+                if (d.* < best) {
+                    best = d.*;
+                    next = k;
+                }
+            }
+            if (best == std.math.inf(f64)) break;
+            straight += best;
+            at = next;
+        }
+        if (length > times * straight) try out.append(a, .{ .net = @intCast(net), .length = length, .straight = straight });
+    }
+    std.mem.sort(LongWay, out.items, {}, struct {
+        fn before(_: void, x: LongWay, y: LongWay) bool {
+            return x.length * y.straight > y.length * x.straight;
+        }
+    }.before);
+    return out.items;
 }
 
 fn isPaired(r: *Router, net: u16) bool {
