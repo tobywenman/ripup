@@ -301,6 +301,37 @@ test "a differential pair runs side by side at its width and gap" {
     }
 }
 
+test "neither half of a pair shuts the other in" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The two pads on the right are in a lane with room for one track. The short way for each
+    // leads past the other's pad, but there is a way out at both ends.
+    const source =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 22 31) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 9.6 14)
+        \\    (pad "1" smd rect (at 0 0) (size 0.3 0.3) (layers "F.Cu") (net "D_P"))
+        \\    (pad "2" smd rect (at 0 3) (size 0.3 0.3) (layers "F.Cu") (net "D_N")))
+        \\  (footprint "b" (layer "F.Cu") (at 6 28)
+        \\    (pad "1" smd rect (at 0 0) (size 0.3 0.3) (layers "F.Cu") (net "D_P"))
+        \\    (pad "2" smd rect (at 0 -25) (size 0.3 0.3) (layers "F.Cu") (net "D_N")))
+        \\  (zone (layers "F.Cu" "B.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 5 5) (xy 9.8 5)
+        \\    (xy 9.8 13.7) (xy 9.3 13.7) (xy 9.3 14.3) (xy 9.8 14.3) (xy 9.8 16.7) (xy 9.3 16.7) (xy 9.3 17.3) (xy 9.8 17.3) (xy 9.8 26) (xy 5 26))))
+        \\  (zone (layers "F.Cu" "B.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 10.35 5) (xy 15 5) (xy 15 26) (xy 10.35 26)))))
+    ;
+    var rules = try ar.Rules.parse(a, try read(a, "testdata/pmod_hub75/pmod_hub75.kicad_pro"));
+    rules.classes = try a.dupe(ar.Rules.Class, &.{.{ .name = "Default", .track = 0.2, .clearance = 0.1, .via = 0.6, .drill = 0.3, .pair_width = 0.13, .pair_gap = 0.17 }});
+    rules.patterns = &.{};
+    const b = try ar.Board.load(a, source, rules);
+    const config: ar.Config = .{ .pair_skew_mm = 0, .pair_apart_mm = 100 };
+    var s = try ar.Space.init(a, &b, &config, null);
+    defer s.deinit();
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+    defer r.deinit();
+    try testing.expectEqual(0, (try r.run()).missing);
+}
+
 /// Length of a net that has a pad at each end and no branches, vias included.
 fn lengthOf(b: ar.Board, net: []const u8) f64 {
     var sum: f64 = 0;

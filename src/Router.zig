@@ -288,35 +288,87 @@ pub const Worker = struct {
         const r = w.r;
         // The first net keeps clear of the other's wire, the second of all of the first. If the
         // first gets in the way of the second, they swap.
-        for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
-            for (unit, 0..) |m, i| {
-                r.ripUpOne(m);
-                r.nets[m].wires = wires[i];
-            }
+        const orders = [_][2]usize{ .{ 0, 1 }, .{ 1, 0 } };
+        var walled_in = true;
+        for (orders) |order| {
+            w.startPair(unit, wires);
             for (order) |i| {
                 try w.keepClearOf(unit[1 - i]);
                 defer w.forget();
                 try w.route(unit[i]);
             }
-            if (r.nets[unit[0]].gaps.items.len + r.nets[unit[1]].gaps.items.len == 0) return true;
+            if (r.missingIn(unit[0]) == 0) return true;
+            walled_in = walled_in and r.nets[unit[order[0]]].gaps.items.len == 0;
+        }
+        // Each has a way, but takes it across the other's pads. So the first leaves the second's
+        // way out of its pads free.
+        if (!walled_in) return false;
+        var way_out: std.ArrayList(Stroke) = .empty;
+        defer way_out.deinit(r.gpa);
+        for (orders) |order| {
+            const first = unit[order[0]];
+            const second = unit[order[1]];
+            w.startPair(unit, wires);
+            {
+                try w.keepClearOf(first);
+                defer w.forget();
+                try w.route(second);
+            }
+            try w.wayOut(second, &way_out);
+            w.startPair(unit, wires);
+            {
+                try w.keepClearOf(second);
+                defer w.forget();
+                try w.avoidStrokes(second, &r.s.kindsOf(second), way_out.items);
+                try w.route(first);
+            }
+            try w.keepClearOf(first);
+            defer w.forget();
+            try w.route(second);
+            if (r.missingIn(unit[0]) == 0) return true;
         }
         return false;
     }
+    fn startPair(w: *Worker, unit: []const u16, wires: [2][]const Wire) void {
+        for (unit, wires) |m, x| {
+            w.r.ripUpOne(m);
+            w.r.nets[m].wires = x;
+        }
+    }
+    /// The net's tracks and vias close to its pads.
+    fn wayOut(w: *Worker, net: u16, out: *std.ArrayList(Stroke)) !void {
+        const r = w.r;
+        const reach_mm = 2;
+        try r.strokesOf(net, &w.strokes);
+        out.clearRetainingCapacity();
+        for (r.s.terminals[net]) |t| {
+            const hub = r.middle(t.nodes);
+            for (w.strokes.items) |stroke| {
+                const pts = stroke.pts;
+                const i: usize = if (pts[0].sub(hub).len() <= reach_mm) 0 else if (pts[1].sub(hub).len() <= reach_mm) 1 else continue;
+                const way = pts[1 - i].sub(pts[i]);
+                var part = stroke;
+                const share = @min(1, reach_mm / @max(way.len(), 1e-9));
+                part.pts = .{ pts[i], .{ .x = pts[i].x + share * way.x, .y = pts[i].y + share * way.y } };
+                try out.append(r.gpa, part);
+            }
+        }
+    }
 
     pub fn keepClearOf(w: *Worker, other: u16) !void {
-        const s = w.r.s;
-        const c = s.board.nets[other].class;
-        try w.keepAway(other, &.{ s.track_kind[c], s.mid_kind[c], s.neck_kind[c], s.lead_kind[c], s.via_kind[c], s.small_kind[c] });
+        try w.keepAway(other, &w.r.s.kindsOf(other));
     }
     fn keepAway(w: *Worker, other: u16, kinds: []const usize) !void {
-        const r = w.r;
-        const s = r.s;
+        try w.r.strokesOf(other, &w.strokes);
+        try w.avoidStrokes(other, kinds, w.strokes.items);
+    }
+    fn avoidStrokes(w: *Worker, other: u16, kinds: []const usize, strokes: []const Stroke) !void {
+        const s = w.r.s;
         const class = s.board.classOf(other);
-        try r.strokesOf(other, &w.strokes);
         for (kinds, 0..) |k, i| {
             if (std.mem.indexOfScalar(usize, kinds[0..i], k) != null) continue;
             const kind = s.kinds[k];
-            for (w.strokes.items) |*stroke| try w.avoidCopper(k, stroke.shape(), s.reachFrom(kind, stroke.half, class.clearance, stroke.drill_r), stroke.layersFor(kind));
+            for (strokes) |*stroke| try w.avoidCopper(k, stroke.shape(), s.reachFrom(kind, stroke.half, class.clearance, stroke.drill_r), stroke.layersFor(kind));
         }
     }
     fn avoidCopper(w: *Worker, k: usize, shape: geom.Shape, reach_mm: f64, layers: Board.LayerSet) !void {

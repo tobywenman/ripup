@@ -557,6 +557,11 @@ pub const Near = struct {
     }
 };
 
+/// All kinds of copper the net can have.
+pub fn kindsOf(s: Space, net: u16) [6]usize {
+    const c = s.board.nets[net].class;
+    return .{ s.track_kind[c], s.mid_kind[c], s.neck_kind[c], s.lead_kind[c], s.via_kind[c], s.small_kind[c] };
+}
 /// Centre-to-edge distance that `kind` must keep from other copper of half-width `r`.
 pub fn reachFrom(s: Space, kind: Kind, r: f64, clearance: f64, drill_r: f64) f64 {
     var reach = r + kind.r + @max(clearance, kind.clearance);
