@@ -8,9 +8,9 @@ Ripup is a PCB autorouter for KiCad 10, written in Zig 0.17 with no dependencies
 
 | | Ripup | Freerouting 2.6.0 |
 |---|---|---|
-| Time | **1.4 s** | 22.3 s |
-| CPU time | **4.9 s** | 189 s |
-| Peak memory | **63 MB** | 1,388 MB |
+| Time | **0.9 s** | 22.3 s |
+| CPU time | **3.3 s** | 189 s |
+| Peak memory | **62 MB** | 1,388 MB |
 | Unconnected / rule errors | 0 / 0 | 0 / 0 |
 | Vias | **7** | 14 |
 | Track length | **595 mm** | 707 mm |
@@ -20,21 +20,20 @@ converter tracks were locked and kept:
 
 | | Ripup | Freerouting 2.6.0 |
 |---|---|---|
-| Time | **43 s** | 15 min 3 s |
-| CPU time | **2 min 6 s** | 96 min |
-| Peak memory | **364 MB** | 2,376 MB |
+| Time | **36 s** | 15 min 3 s |
+| CPU time | **1 min 36 s** | 96 min |
+| Peak memory | **369 MB** | 2,376 MB |
 | Unconnected | **0** | 8 |
 | Rule errors | **0** | 2 |
-| Vias | **227** | 280 |
-| Track length | **4,067 mm** | 4,483 mm |
+| Vias | **244** | 280 |
+| Track length | **4,056 mm** | 4,483 mm |
 
 Freerouting was limited to 25 passes here; its log still showed 5 unrouted at the last one. Four of its 8 gaps are pieces
 of the ground pour, which it doesn't model and a few stitching vias would join. The other four are USB PHY pins with only
 a few hundredths of a mm to spare.
 
 Both routers start from the same stripped board. KiCad refills the zones and runs its own design rule check on the result.
-Measured on a Ryzen 7 5700U, with four Ripup attempts in parallel. The times are from before Ripup routed differential
-pairs, which takes about 6% more CPU time on FMC-IO. These are only two boards, and Ripup was developed on
+Measured on a Ryzen 7 5700U, with four Ripup attempts in parallel. These are only two boards, and Ripup was developed on
 them, so expect less elsewhere. Java also takes spare memory when it can: with its heap capped at 128 MB, Freerouting
 peaked at 635 MB on the first board and took 29.7 s.
 
