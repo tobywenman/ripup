@@ -296,6 +296,8 @@ pub const Worker = struct {
     avoided: std.ArrayList(Spot) = .empty,
     /// The way between two terminals has to lead past this node.
     detour: ?Detour = null,
+    /// Gives up on a pair that has no room to run side by side, instead of routing it one by one.
+    together: bool = false,
     strokes: std.ArrayList(Stroke) = .empty,
 
     /// Routes a net, or both nets of a pair.
@@ -317,7 +319,7 @@ pub const Worker = struct {
                 for (unit) |m| r.ripUpOne(m);
             }
         }
-        _ = try w.routeBoth(unit, @splat(&.{}));
+        if (!w.together) _ = try w.routeBoth(unit, @splat(&.{}));
     }
 
     /// Side by side tracks for as many of the legs as have room, clear of each other.

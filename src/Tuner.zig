@@ -562,6 +562,8 @@ fn blockers(t: *Tuner, w: *Router.Worker, random: std.Random, x: Unit, plan: ?Pl
 fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: *Unit, old: Saved, plan: ?Plan) !bool {
     const r = t.r;
     if (!x.aimed) {
+        w.together = old.beside > 0;
+        defer w.together = false;
         try t.routeBy(w, x.*, null);
         if (r.missingIn(x.nets[0]) > 0 or old.cameApart(r)) return false;
         for (x.nets) |net| try r.occupyOne(net);
@@ -576,6 +578,9 @@ fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: *Unit, old: Saved,
     }
     var best: ?Unit = null;
     var kept: Saved = undefined;
+    // Such a way would be turned down for having come apart.
+    w.together = old.beside > 0;
+    defer w.together = false;
     // The direct way comes first for a net that was too long, and last for the others.
     const direct_at: usize = if (@max(x.length[0], x.length[1]) > x.target + x.within) 0 else 3;
     for (0..4) |try_nr| {
