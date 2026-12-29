@@ -889,7 +889,7 @@ pub const Worker = struct {
             }
             left -= 1;
             const found = w.findPath(net, pieces.items, @intCast(current), if (r.hasty and r.quick) 50_000 else if ((r.strict and n.pour == null) or r.hasty or w.avoided.items.len > 0) 200_000 else if (n.pour == null and !n.reachable) 1_000_000 else std.math.maxInt(usize)) catch |e| switch (e) {
-                error.LongSearch => if (n.wires.len > 0 or r.hasty or (r.quick and r.strict)) null else if (try w.shutIn(a, net, pieces.items)) |p| {
+                error.LongSearch => if (n.wires.len > 0 or r.hasty or (r.quick and r.strict)) null else if (try w.shutIn(a, net, pieces.items, 3_000_000)) |p| {
                     try n.gaps.append(w.arena.allocator(), pieces.items[p].nodes.items[0]);
                     for (pieces.items[p].nodes.items) |node| w.label[node].of = 0;
                     pieces.items[p].nodes = .empty;
@@ -960,45 +960,97 @@ pub const Worker = struct {
 
     /// Finds a piece that nothing can get to, if there is one. Such a piece usually sits in
     /// a small pocket, while `findPath` would search the rest of the board before it gave up.
-    fn shutIn(w: *Worker, a: std.mem.Allocator, net: u16, pieces: []const Piece) !?usize {
-        const most = 3_000_000;
+    /// Looks round all pieces in turns, so that the smallest pocket decides how long it takes.
+    /// Gives up after `most` places.
+    fn shutIn(w: *Worker, a: std.mem.Allocator, net: u16, pieces: []const Piece, most: usize) !?usize {
+        const Flood = struct {
+            todo: std.ArrayList(u32) = .empty,
+            at: usize = 0,
+            /// Pieces that met have the same one.
+            group: usize,
+        };
         const r = w.r;
         const s = r.s;
         const class = s.board.nets[net].class;
         const holes = [_]usize{ s.via_kind[class], s.small_kind[class] };
-        var todo: std.ArrayList(u32) = .empty;
-        next_piece: for (pieces, 0..) |p, i| {
-            if (p.nodes.items.len == 0) continue;
-            w.newSearch();
-            todo.clearRetainingCapacity();
-            for (p.nodes.items) |n| if (w.hasTrackRoom(net, n) and s.routable[n / s.area]) try w.visit(a, &todo, n);
-            var at: usize = 0;
-            while (at < todo.items.len) : (at += 1) {
-                if (at > most) continue :next_piece;
-                const n = todo.items[at];
-                if (w.labelOf(n)) |l| if (l != i) continue :next_piece;
+        const floods = try a.alloc(Flood, pieces.len);
+        const sizes = try a.alloc(usize, pieces.len);
+        const busy = try a.alloc(bool, pieces.len);
+        w.newSearch();
+        for (pieces, floods, 0..) |p, *f, i| {
+            f.* = .{ .group = i };
+            for (p.nodes.items) |n| if (w.at[n].seen != w.search) {
+                w.at[n] = .{ .cost = @floatFromInt(i), .seen = w.search, .from = start };
+                try f.todo.append(a, n);
+            };
+        }
+        var steps: usize = 0;
+        while (true) {
+            for (floods, 0..) |*f, i| for (0..64) |_| {
+                if (f.at == f.todo.items.len) break;
+                steps += 1;
+                if (steps > most) return null;
+                const n = f.todo.items[f.at];
+                f.at += 1;
                 const xy = n % s.area;
-                for (0..8) |d| {
+                var nexts: [8 + 32]u32 = undefined;
+                var count: usize = 0;
+                // Tracks only run on layers for them, also from copper that is on others too.
+                if (s.routable[n / s.area] and w.hasTrackRoom(net, n)) for (0..8) |d| {
                     const next: u32 = @intCast(@as(i64, n) + dy[d] * @as(i64, s.w) + dx[d]);
-                    if (w.hasTrackRoom(net, next)) try w.visit(a, &todo, next);
-                }
+                    if (!w.hasTrackRoom(net, next)) continue;
+                    nexts[count] = next;
+                    count += 1;
+                };
                 if (w.isFree(holes[0], net, xy) or w.isFree(holes[1], net, xy)) for (s.routable, 0..) |ok, l| {
                     const next: u32 = @intCast(l * s.area + xy);
-                    if (ok or w.labelOf(next) != null) {
-                        // Copper that only a via can get to may lie on a layer without tracks.
-                        if (w.labelOf(next)) |other| if (other != i) continue :next_piece;
-                        if (w.hasTrackRoom(net, next)) try w.visit(a, &todo, next);
-                    }
+                    // Copper that only a via can get to may lie on a layer without tracks.
+                    if (w.labelOf(next) == null and !(ok and w.hasTrackRoom(net, next))) continue;
+                    nexts[count] = next;
+                    count += 1;
                 };
+                for (nexts[0..count]) |next| {
+                    if (w.at[next].seen == w.search) {
+                        const other = floods[@intFromFloat(w.at[next].cost)].group;
+                        const own = f.group;
+                        if (other != own) for (floods) |*x| if (x.group == own) {
+                            x.group = other;
+                        };
+                        continue;
+                    }
+                    w.at[next] = .{ .cost = @floatFromInt(i), .seen = w.search, .from = start };
+                    try f.todo.append(a, next);
+                }
+            };
+            @memset(sizes, 0);
+            @memset(busy, false);
+            for (pieces, floods) |p, f| if (p.nodes.items.len > 0) {
+                sizes[f.group] += 1;
+                busy[f.group] = busy[f.group] or f.at < f.todo.items.len;
+            };
+            var groups: usize = 0;
+            var going: usize = 0;
+            for (sizes, busy) |size, on| {
+                groups += @intFromBool(size > 0);
+                going += @intFromBool(on);
             }
-            return i;
+            if (groups < 2) return null;
+            // Alone, and with nowhere left to go. Or the only one that still has, as the others
+            // would have met it. Pieces that are shut in together can still be joined.
+            for (pieces, floods, 0..) |p, f, i| {
+                if (p.nodes.items.len > 0 and sizes[f.group] == 1 and (!busy[f.group] or going == 1)) return i;
+            }
+            if (going < 2) return null;
         }
-        return null;
     }
     /// Does any track the net may have here fit?
     fn hasTrackRoom(w: *Worker, net: u16, node: u32) bool {
         const s = w.r.s;
-        return w.isFree(s.trackKind(net, if (s.mayNarrow(net, node)) .narrow else .full), net, node);
+        const narrow = s.trackKind(net, .narrow);
+        const full = s.trackKind(net, .full);
+        // Looking up how close the pads are takes longest, so leave it for last.
+        if (!w.isFree(narrow, net, node)) return false;
+        return narrow == full or w.isFree(full, net, node) or s.mayNarrow(net, node);
     }
     /// May the net put this kind of copper here? Never where the other net of a pair is.
     fn isFree(w: *Worker, kind: usize, net: u16, i: u32) bool {
