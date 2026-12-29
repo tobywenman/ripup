@@ -116,18 +116,77 @@ pub const Net = struct {
     /// Around its pads.
     box: Bounds = undefined,
 };
-const Open = struct {
-    /// Cost so far plus the estimate to go.
-    f: f32,
-    cost: f32,
+/// A place the search can go on from. Costs are never below 0, so the bits of the floats sort
+/// like the floats themselves, and both fit in one number to compare.
+const Open = extern struct {
+    /// Inverted: on a tie, go on from the path that is further along.
+    cost_bits: u32,
+    f_bits: u32,
     node: u32,
-    fn order(_: void, a: Open, b: Open) std.math.Order {
-        // On a tie, go on from the path that is further along.
-        if (a.f == b.f) return std.math.order(b.cost, a.cost);
-        return std.math.order(a.f, b.f);
+
+    /// `total` is the cost so far plus the estimate to go.
+    fn init(total: f32, so_far: f32, node: u32) Open {
+        return .{ .cost_bits = ~@as(u32, @bitCast(so_far)), .f_bits = @bitCast(total), .node = node };
+    }
+    fn f(o: Open) f32 {
+        return @bitCast(o.f_bits);
+    }
+    fn cost(o: Open) f32 {
+        return @bitCast(~o.cost_bits);
+    }
+    fn key(o: *const Open) u64 {
+        return @as(u64, o.f_bits) << 32 | o.cost_bits;
     }
 };
-const Queue = std.PriorityQueue(Open, void, Open.order);
+/// Binary heap, smallest key first. Most of a search is spent in here, and which child is
+/// smaller is a coin toss, so `pop` picks it without a branch.
+const Queue = struct {
+    items: std.ArrayList(Open) = .empty,
+
+    const empty: Queue = .{};
+    fn deinit(q: *Queue, gpa: std.mem.Allocator) void {
+        q.items.deinit(gpa);
+    }
+    fn clearRetainingCapacity(q: *Queue) void {
+        q.items.clearRetainingCapacity();
+    }
+    fn push(q: *Queue, gpa: std.mem.Allocator, new: Open) !void {
+        try q.items.append(gpa, new);
+        q.rise(q.items.items.len - 1, new);
+    }
+    fn pop(q: *Queue) ?Open {
+        const last = q.items.pop() orelse return null;
+        const items = q.items.items;
+        if (items.len == 0) return last;
+        const first = items[0];
+        // The last one nearly always belongs far down, so move the hole all the way first.
+        var hole: usize = 0;
+        while (2 * hole + 2 < items.len) {
+            const left = 2 * hole + 1;
+            const child = left + @intFromBool(items[left + 1].key() < items[left].key());
+            items[hole] = items[child];
+            hole = child;
+        }
+        if (2 * hole + 1 < items.len) {
+            items[hole] = items[2 * hole + 1];
+            hole = 2 * hole + 1;
+        }
+        q.rise(hole, last);
+        return first;
+    }
+    /// Puts `new` in the free place `from` or above it.
+    fn rise(q: *Queue, from: usize, new: Open) void {
+        const items = q.items.items;
+        var hole = from;
+        while (hole > 0) {
+            const parent = (hole - 1) / 2;
+            if (new.key() >= items[parent].key()) break;
+            items[hole] = items[parent];
+            hole = parent;
+        }
+        items[hole] = new;
+    }
+};
 /// There is one of these for each grid point and thread, so keep it small.
 const State = struct {
     cost: f32,
@@ -227,6 +286,8 @@ pub const Worker = struct {
     at: []State,
     search: u16 = 0,
     queue: Queue = .empty,
+    /// Boxes round the pieces the current search may end at.
+    targets: std.ArrayList(Bounds) = .empty,
     /// Which piece of the current net's copper a node belongs to, if `of` matches `labels`.
     label: []Label,
     labels: u16 = 0,
@@ -598,18 +659,18 @@ pub const Worker = struct {
             const p = s.point(xy);
             const cost: f32 = @floatCast(apart * p.sub(ends[0].at).len() + w.viasTo(ends[0], l));
             w.at[node] = .{ .cost = cost, .seen = w.search, .from = start };
-            try w.queue.push(r.gpa, .{ .f = cost + r.pull() * atLeast(p, ends[1].at, fan), .cost = cost, .node = node });
+            try w.queue.push(r.gpa, .init(cost + r.pull() * atLeast(p, ends[1].at, fan), cost, node));
         };
         var best: struct { cost: f64 = std.math.inf(f64), node: u32 = 0 } = .{};
         var steps: usize = 0;
         while (w.queue.pop()) |open| {
-            if (open.f >= best.cost) break;
+            if (open.f() >= best.cost) break;
             steps += 1;
             if (r.quick and steps > 500_000) break;
             if (r.hasty and steps > 50_000) break;
             const node = open.node;
             const base = w.at[node].cost;
-            if (open.cost > base) continue;
+            if (open.cost() > base) continue;
             const layer = node / s.area;
             const here = s.point(node);
             const left = here.sub(ends[1].at).len();
@@ -632,7 +693,7 @@ pub const Worker = struct {
                 }
                 if (w.known(next, cost)) continue;
                 w.at[next] = .{ .cost = cost, .seen = w.search, .from = @intCast(d) };
-                try w.queue.push(r.gpa, .{ .f = cost + r.pull() * atLeast(s.point(next), ends[1].at, fan), .cost = cost, .node = next });
+                try w.queue.push(r.gpa, .init(cost + r.pull() * atLeast(s.point(next), ends[1].at, fan), cost, next));
             }
         }
         if (best.cost == std.math.inf(f64)) return null;
@@ -984,10 +1045,15 @@ pub const Worker = struct {
         const own_small = s.own[sk];
         const g: f32 = @floatCast(s.grid);
         const history_cost = s.config.history_cost;
-        const estimate = r.nets[net].pour == null;
-        const weight = r.pull();
+        // Pours search without an estimate.
+        const weight: f32 = if (r.nets[net].pour == null) r.pull() else 0;
+        var least_factor = std.math.inf(f32);
+        for (widths[0..count]) |x| least_factor = @min(least_factor, x.factor);
+        const width: i64 = s.w;
         w.newSearch();
         w.queue.clearRetainingCapacity();
+        w.targets.clearRetainingCapacity();
+        for (pieces, 0..) |p, k| if (k != source and p.nodes.items.len > 0) try w.targets.append(r.gpa, p.box);
         for (pieces[source].nodes.items) |node| {
             if (!s.routable[node / s.area] and r.nets[net].pour == null) continue;
             if (own_neck[node] != 0 and own_neck[node] != net) continue;
@@ -995,7 +1061,7 @@ pub const Worker = struct {
             if (special and w.avoid[nk][node]) continue;
             if (w.at[node].seen == w.search) continue;
             w.at[node] = .{ .cost = 0, .seen = w.search, .from = start };
-            try w.queue.push(r.gpa, .{ .f = if (estimate) weight * w.toGo(pieces, source, node) else 0, .cost = 0, .node = node });
+            try w.queue.push(r.gpa, .init(if (weight > 0) weight * w.toGo(@intCast(node % s.area % s.w), @intCast(node % s.area / s.w), node / s.area) else 0, 0, node));
         }
         var steps: usize = 0;
         while (w.queue.pop()) |open| {
@@ -1004,7 +1070,7 @@ pub const Worker = struct {
             const node = open.node;
             const base = w.at[node].cost;
             // A cheaper way here was found since, or it is done.
-            if (open.cost > base) continue;
+            if (open.cost() > base) continue;
             if (w.labelOf(node)) |l| if (l != source) return try w.trace(node);
             // The estimate is too high then, so cheaper ways to places that are done turn up all the
             // time. Going on from there again takes forever and gains little. A cost below 0 can't be
@@ -1012,7 +1078,9 @@ pub const Worker = struct {
             if (r.quick) w.at[node].cost = -base;
 
             const layer = node / s.area;
-            const xy = node % s.area;
+            const xy: u32 = @intCast(node - layer * s.area);
+            const row: i32 = @intCast(xy / s.w);
+            const col: i32 = @intCast(xy % s.w);
             const from = w.at[node].from;
             // A step needs room for its width at both ends.
             var fits: [3]bool = undefined;
@@ -1023,10 +1091,12 @@ pub const Worker = struct {
             }
             if (s.routable[layer]) for (0..8) |d| {
                 // The border is always blocked, so a step never leaves the grid.
-                const next: u32 = @intCast(@as(i64, node) + dy[d] * @as(i64, s.w) + dx[d]);
+                const next: u32 = @intCast(@as(i64, node) + dy[d] * width + dx[d]);
+                const len: f32 = if (d % 2 == 0) g else g * std.math.sqrt2;
+                // Most places around are done already. Seeing that first saves looking up the rest.
+                if (w.known(next, base + len * (s.layer_cost[layer] * least_factor))) continue;
                 const o = own_neck[next];
                 if (o != 0 and o != net) continue; // not even a narrow track fits
-                const len: f32 = if (d % 2 == 0) g else g * std.math.sqrt2;
                 var step = std.math.inf(f32);
                 var size: Size = .full;
                 for (widths[0..count], fits[0..count]) |x, fit| {
@@ -1048,7 +1118,7 @@ pub const Worker = struct {
                     if (eighths > 2) continue;
                     cost += s.config.bend_cost * @as(f32, if (eighths == 2) 4 else @floatFromInt(eighths));
                 }
-                try w.reach(pieces, source, next, cost, @intCast(d), size, estimate);
+                try w.reach(next, col + dx[d], row + dy[d], layer, cost, @intCast(d), size, weight);
             };
             if (from >= via and from != start) continue;
             var hop = std.math.inf(f32);
@@ -1071,7 +1141,7 @@ pub const Worker = struct {
                 const next: u32 = @intCast(l * s.area + xy);
                 if (l == layer or w.known(next, cost)) continue;
                 if (w.nearOwnVia(net, xy)) break;
-                if (s.routable[l] or w.labelOf(next) != null) try w.reach(pieces, source, next, cost, @intCast(via + layer), via_size, estimate);
+                if (s.routable[l] or w.labelOf(next) != null) try w.reach(next, col, row, l, cost, @intCast(via + layer), via_size, weight);
             }
         }
         return null;
@@ -1083,28 +1153,25 @@ pub const Worker = struct {
         return a.seen == w.search and cost >= a.cost - 1e-5;
     }
 
-    fn reach(w: *Worker, pieces: []const Piece, source: u16, node: u32, cost: f32, from: u8, size: Size, estimate: bool) !void {
-        const r = w.r;
+    /// `x` and `y` are those of `node`, on `layer`.
+    fn reach(w: *Worker, node: u32, x: i32, y: i32, layer: usize, cost: f32, from: u8, size: Size, weight: f32) !void {
         if (w.known(node, cost)) return;
         w.at[node] = .{ .cost = cost, .seen = w.search, .from = from, .size = size };
-        try w.queue.push(r.gpa, .{ .f = cost + if (estimate) w.r.pull() * w.toGo(pieces, source, node) else 0, .cost = cost, .node = node });
+        try w.queue.push(w.r.gpa, .init(cost + if (weight > 0) weight * w.toGo(x, y, layer) else 0, cost, node));
     }
 
-    /// Lower bound on the cost from a node to the nearest other piece.
-    fn toGo(w: *Worker, pieces: []const Piece, source: u16, node: u32) f32 {
-        const r = w.r;
-        const i = node % r.s.area;
-        const x: i32 = @intCast(i % r.s.w);
-        const y: i32 = @intCast(i / r.s.w);
-        const here = layerBit(node / r.s.area);
+    /// Lower bound on the cost from a place to the nearest of `targets`.
+    fn toGo(w: *Worker, x: i32, y: i32, layer: usize) f32 {
+        const s = w.r.s;
+        const here = layerBit(@intCast(layer));
+        const g: f32 = @floatCast(s.grid);
         var best: f32 = std.math.inf(f32);
-        for (pieces, 0..) |p, k| {
-            if (k == source or p.nodes.items.len == 0) continue;
-            const a: f32 = @floatFromInt(@max(p.box.x0 - x, x - p.box.x1, 0));
-            const b: f32 = @floatFromInt(@max(p.box.y0 - y, y - p.box.y1, 0));
+        for (w.targets.items) |box| {
+            const a: f32 = @floatFromInt(@max(box.x0 - x, x - box.x1, 0));
+            const b: f32 = @floatFromInt(@max(box.y0 - y, y - box.y1, 0));
             // A piece that has nothing on this layer costs at least one via.
-            const vias: f32 = if (p.box.layers & here == 0) r.s.config.via_cost else 0;
-            best = @min(best, (@max(a, b) + (std.math.sqrt2 - 1) * @min(a, b)) * @as(f32, @floatCast(r.s.grid)) + vias);
+            const vias: f32 = if (box.layers & here == 0) s.config.via_cost else 0;
+            best = @min(best, (@max(a, b) + (std.math.sqrt2 - 1) * @min(a, b)) * g + vias);
         }
         return best;
     }
@@ -1190,6 +1257,7 @@ pub fn init(gpa: std.mem.Allocator, arena: std.mem.Allocator, s: *const Space, s
 pub fn deinit(r: *Router) void {
     for (r.workers) |*w| {
         w.queue.deinit(r.gpa);
+        w.targets.deinit(r.gpa);
         w.arena.deinit();
         pages.free(State, w.at);
         pages.free(Label, w.label);
