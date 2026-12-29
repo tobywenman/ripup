@@ -52,8 +52,11 @@ pub fn find(arena: std.mem.Allocator, s: *const Space, before: *const Board) !Re
     const lost = try arena.alloc(bool, b.nets.len);
     @memset(strokes, .empty);
     @memset(lost, false);
-    var check: Check = .{ .s = s, .boxes = try arena.alloc(geom.Box, b.items.len) };
-    for (b.items, check.boxes) |item, *box| box.* = boxOf(item);
+    const check: Check = try .init(arena, s);
+    // The tracks and vias that the new board has already.
+    const there = try arena.alloc(std.ArrayList(Board.Item), b.nets.len);
+    @memset(there, .empty);
+    for (b.items) |item| if (item.kind != .pad and item.net != Board.no_net and !s.skip[item.net]) try there[item.net].append(arena, item);
     for (before.items) |item| if (item.kind != .pad) {
         const net = ids.get(before.nets[item.net].name) orelse continue;
         if (net == Board.no_net or s.skip[net]) continue;
@@ -65,7 +68,7 @@ pub fn find(arena: std.mem.Allocator, s: *const Space, before: *const Board) !Re
                     lost[net] = true;
                     continue;
                 } };
-            if (isThere(b, net, stroke)) continue;
+            if (isThere(there[net].items, stroke)) continue;
             if (check.fits(net, stroke)) try strokes[net].append(arena, stroke) else lost[net] = true;
         }
     };
@@ -102,14 +105,14 @@ fn boxOf(item: Board.Item) geom.Box {
     return box;
 }
 /// Is this track or via already on the new board?
-fn isThere(b: *const Board, net: u16, x: Stroke) bool {
+fn isThere(items: []const Board.Item, x: Stroke) bool {
     const near = struct {
         fn f(p: Point, q: Point) bool {
             return @abs(p.x - q.x) < 1e-5 and @abs(p.y - q.y) < 1e-5;
         }
     }.f;
-    for (b.items) |item| {
-        if (item.net != net or item.kind == .pad or (item.kind == .via) != (x.layer == null)) continue;
+    for (items) |item| {
+        if ((item.kind == .via) != (x.layer == null)) continue;
         if (x.layer) |l| if (!item.layers.isSet(l)) continue;
         for (item.shapes) |shape| {
             const p = shape.pts[0];
@@ -123,6 +126,31 @@ fn isThere(b: *const Board, net: u16, x: Stroke) bool {
 const Check = struct {
     s: *const Space,
     boxes: []geom.Box,
+    /// Which items each strip of the board has, from left to right. Wide ones are in several.
+    strips: []std.ArrayList(u32),
+    left: f64,
+
+    const strip_mm = 1;
+
+    fn init(arena: std.mem.Allocator, s: *const Space) !Check {
+        const items = s.board.items;
+        var c: Check = .{ .s = s, .boxes = try arena.alloc(geom.Box, items.len), .strips = &.{}, .left = std.math.inf(f64) };
+        var right = -std.math.inf(f64);
+        for (items, c.boxes) |item, *box| {
+            box.* = boxOf(item);
+            c.left = @min(c.left, box.x0);
+            right = @max(right, box.x1);
+        }
+        if (items.len == 0) return c;
+        c.strips = try arena.alloc(std.ArrayList(u32), @as(usize, @intFromFloat((right - c.left) / strip_mm)) + 1);
+        @memset(c.strips, .empty);
+        // An item without any shape has an empty box, with its left end past the right one.
+        for (c.boxes, 0..) |box, i| if (box.x0 <= box.x1) for (c.strips[c.strip(box.x0) .. c.strip(box.x1) + 1]) |*list| try list.append(arena, @intCast(i));
+        return c;
+    }
+    fn strip(c: Check, x: f64) usize {
+        return @intFromFloat(std.math.clamp((x - c.left) / strip_mm, 0, @as(f64, @floatFromInt(c.strips.len - 1))));
+    }
 
     /// Does it keep to the rules, as far as the board itself goes? The same rules as when the
     /// grid is set up, but exact.
@@ -152,7 +180,9 @@ const Check = struct {
         const x1 = @max(x.pts[0].x, x.pts[1].x) + reach;
         const y0 = @min(x.pts[0].y, x.pts[1].y) - reach;
         const y1 = @max(x.pts[0].y, x.pts[1].y) + reach;
-        for (b.items, c.boxes) |item, box| {
+        if (c.strips.len > 0) for (c.strips[c.strip(x0) .. c.strip(x1) + 1]) |list| for (list.items) |i| {
+            const item = b.items[i];
+            const box = c.boxes[i];
             if (box.x0 > x1 or box.x1 < x0 or box.y0 > y1 or box.y1 < y0) continue;
             if (item.net != net and (x.layer == null or item.layers.isSet(x.layer.?))) {
                 const need = s.reachFrom(kind, 0, @max(item.clearance, b.classOf(item.net).clearance), 0);
@@ -163,7 +193,7 @@ const Check = struct {
                 if ((item.net != net or !hole.plated) and d < x.half + rules.hole_clearance - 1e-5) return false;
                 if (x.layer == null and d < x.drill_r + rules.hole_to_hole - 1e-5) return false;
             }
-        }
+        };
         return true;
     }
     fn nearPads(c: Check, net: u16, p: Point, limit: f64) bool {
