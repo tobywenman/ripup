@@ -299,6 +299,7 @@ pub const Worker = struct {
     /// Gives up on a pair that has no room to run side by side, instead of routing it one by one.
     together: bool = false,
     strokes: std.ArrayList(Stroke) = .empty,
+    todo: std.ArrayList(u32) = .empty,
 
     /// Routes a net, or both nets of a pair.
     pub fn routeUnit(w: *Worker, net: u16) !void {
@@ -1016,8 +1017,44 @@ pub const Worker = struct {
         w.search += 1;
     }
 
+    /// Are the ends of a search in a small pocket that `source` lies outside of? Then there is no
+    /// way, and a look round there says so much sooner than a search from the other side. Only
+    /// for searches that keep clear of everything.
+    fn closedIn(w: *Worker, net: u16, pieces: []const Piece, source: u16) !bool {
+        const most = 4000;
+        const r = w.r;
+        const s = r.s;
+        const class = s.board.nets[net].class;
+        const holes = [_]usize{ s.via_kind[class], s.small_kind[class] };
+        const neck = s.trackKind(net, .narrow);
+        w.newSearch();
+        w.todo.clearRetainingCapacity();
+        for (pieces, 0..) |p, i| if (i != source) for (p.nodes.items) |n| try w.visit(r.gpa, &w.todo, n);
+        var at: usize = 0;
+        while (at < w.todo.items.len) : (at += 1) {
+            if (at >= most) return false;
+            const n = w.todo.items[at];
+            if (w.labelOf(n)) |l| if (l == source) return false;
+            const xy = n % s.area;
+            // This may be more than the search can use, but never less.
+            if (s.routable[n / s.area] and w.isFree(neck, net, n)) for (0..8) |d| {
+                const next: u32 = @intCast(@as(i64, n) + dy[d] * @as(i64, s.w) + dx[d]);
+                if (w.isFree(neck, net, next)) try w.visit(r.gpa, &w.todo, next);
+            };
+            if (w.isFree(holes[0], net, xy) or w.isFree(holes[1], net, xy)) for (0..s.board.layers.len) |l| {
+                const next: u32 = @intCast(l * s.area + xy);
+                if (w.isFree(neck, net, next) or w.labelOf(next) != null) try w.visit(r.gpa, &w.todo, next);
+            };
+        }
+        return true;
+    }
+
     /// Cheapest path from piece `source` to any other piece (A*). Fails after `most` steps.
     fn findPath(w: *Worker, net: u16, pieces: []const Piece, source: u16, most: usize) !?Link {
+        const n = &w.r.nets[net];
+        // Elsewhere it matters which end is shut in.
+        const hopeless = w.r.strict and n.pour == null and (w.r.hasty or w.r.quick or n.wires.len > 0) and try w.closedIn(net, pieces, source);
+        if (hopeless) return null;
         const special = w.avoided.items.len > 0 or w.r.s.narrow_within[w.r.s.board.nets[net].class] < std.math.inf(f64);
         return if (special) w.searchPath(true, net, pieces, source, most) else w.searchPath(false, net, pieces, source, most);
     }
@@ -1266,6 +1303,7 @@ pub fn deinit(r: *Router) void {
         for (w.avoid) |x| pages.free(bool, x);
         w.avoided.deinit(r.gpa);
         w.strokes.deinit(r.gpa);
+        w.todo.deinit(r.gpa);
     }
     for (r.users, r.history) |u, h| {
         pages.free(u8, u);
