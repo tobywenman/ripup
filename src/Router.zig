@@ -658,7 +658,9 @@ pub const Worker = struct {
         var it = s.near(.{ .pts = &.{ends[0].at} }, fan);
         while (it.next()) |xy| for (s.routable, 0..) |ok, l| {
             const node: u32 = @intCast(l * s.area + xy);
-            if (!ok or (s.own[k][node] != 0 and s.own[k][node] != owner) or (r.strict and r.users[k][node] > 0) or w.avoid[k][node]) continue;
+            // Side by side it only runs where both nets belong. The steps don't change layers.
+            if (!ok or !s.belongsOn(net, l) or !s.belongsOn(unit[1], l)) continue;
+            if ((s.own[k][node] != 0 and s.own[k][node] != owner) or (r.strict and r.users[k][node] > 0) or w.avoid[k][node]) continue;
             const p = s.point(xy);
             const cost: f32 = @floatCast(apart * p.sub(ends[0].at).len() + w.viasTo(ends[0], l));
             w.at[node] = .{ .cost = cost, .seen = w.search, .from = start };
@@ -1046,6 +1048,7 @@ pub const Worker = struct {
     /// Does any track the net may have here fit?
     fn hasTrackRoom(w: *Worker, net: u16, node: u32) bool {
         const s = w.r.s;
+        if (!s.mayRun(net, node)) return false;
         const narrow = s.trackKind(net, .narrow);
         const full = s.trackKind(net, .full);
         // Looking up how close the pads are takes longest, so leave it for last.
@@ -1107,11 +1110,11 @@ pub const Worker = struct {
         // Elsewhere it matters which end is shut in.
         const hopeless = w.r.strict and n.pour == null and (w.r.hasty or w.r.quick or n.wires.len > 0) and try w.closedIn(net, pieces, source);
         if (hopeless) return null;
-        const special = w.avoided.items.len > 0 or w.r.s.narrow_within[w.r.s.board.nets[net].class] < std.math.inf(f64);
+        const special = w.avoided.items.len > 0 or w.r.s.limits[net] != null or w.r.s.narrow_within[w.r.s.board.nets[net].class] < std.math.inf(f64);
         return if (special) w.searchPath(true, net, pieces, source, most) else w.searchPath(false, net, pieces, source, most);
     }
     /// `special` nets have a pair's other net to keep clear of, or may not be narrowed
-    /// everywhere. The rest go without those checks, which saves time.
+    /// or have tracks everywhere. The rest go without those checks, which saves time.
     fn searchPath(w: *Worker, comptime special: bool, net: u16, pieces: []const Piece, source: u16, most: usize) !?Link {
         const r = w.r;
         const s = r.s;
@@ -1188,6 +1191,7 @@ pub const Worker = struct {
                 if (w.known(next, base + len * (s.layer_cost[layer] * least_factor))) continue;
                 const o = own_neck[next];
                 if (o != 0 and o != net) continue; // not even a narrow track fits
+                if (special and !s.mayRun(net, next)) continue;
                 var step = std.math.inf(f32);
                 var size: Size = .full;
                 for (widths[0..count], fits[0..count]) |x, fit| {
@@ -1232,7 +1236,7 @@ pub const Worker = struct {
                 const next: u32 = @intCast(l * s.area + xy);
                 if (l == layer or w.known(next, cost)) continue;
                 if (w.nearOwnVia(net, xy)) break;
-                if (s.routable[l] or w.labelOf(next) != null) try w.reach(next, col, row, l, cost, @intCast(via + layer), via_size, weight);
+                if ((s.routable[l] and (!special or s.mayRun(net, next))) or w.labelOf(next) != null) try w.reach(next, col, row, l, cost, @intCast(via + layer), via_size, weight);
             }
         }
         return null;

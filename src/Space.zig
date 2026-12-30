@@ -39,6 +39,15 @@ pub const Terminal = struct {
     items: []const Board.Item = &.{},
 };
 pub const Order = struct { stops: []const u32 = &.{}, stub_mm: f64 = 0 };
+/// The layers a net's tracks have to stay on. Around pads that lie on none of them, they may run
+/// on the pad's layers too.
+pub const Limit = struct {
+    layers: Board.LayerSet,
+    stub_mm: f64,
+    pads: []const Pad,
+
+    const Pad = struct { box: geom.Box, layers: Board.LayerSet };
+};
 /// Joins a pad to the grid when no grid point lies inside it.
 pub const Stub = struct { node: u32, to: Point };
 
@@ -60,6 +69,8 @@ via_pace: f64,
 /// The average of the layers with tracks. 0 if nets are matched by length.
 ps_per_mm: f64,
 routable: []const bool,
+/// Per net. Null if it may use all layers for tracks.
+limits: []?Limit,
 kinds: []const Kind,
 /// Nets that are not to be routed.
 skip: []const bool,
@@ -119,6 +130,11 @@ pub fn checkNames(board: *const Board, config: *const Config) !void {
     for (config.match) |m| for (m.offsets) |o| {
         for (board.nets) |n| {
             if (std.mem.eql(u8, n.name, o.net)) break;
+        } else return error.UnknownNet;
+    };
+    for (config.only_layers) |o| for (o.nets) |glob| {
+        for (board.nets) |n| {
+            if (Rules.globMatch(glob, n.name)) break;
         } else return error.UnknownNet;
     };
     for (config.pad_delays) |d| {
@@ -221,6 +237,7 @@ fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, o
         if (!sk.*) used[net.class] = true;
     }
 
+    const limits = try findLimits(arena, board, config, skip, routable);
     const mate = try arena.alloc(u16, board.nets.len);
     @memset(mate, 0);
     const paired = try arena.alloc(bool, board.rules.classes.len);
@@ -305,6 +322,7 @@ fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, o
         .via_pace = via_pace,
         .ps_per_mm = average,
         .routable = routable,
+        .limits = limits,
         .kinds = kinds.items,
         .skip = skip,
         .own = own,
@@ -801,6 +819,50 @@ fn findOrders(s: *const Space, arena: std.mem.Allocator) ![]const Order {
         if (stops.items.len > 2) o.* = .{ .stops = stops.items, .stub_mm = rule.stub_mm };
     }
     return out;
+}
+fn findLimits(arena: std.mem.Allocator, board: *const Board, config: *const Config, skip: []const bool, routable: []const bool) ![]?Limit {
+    const out = try arena.alloc(?Limit, board.nets.len);
+    @memset(out, null);
+    for (config.only_layers) |rule| {
+        var layers: Board.LayerSet = .empty;
+        for (rule.layers) |name| {
+            const l = for (board.layers, 0..) |x, l| {
+                if (std.mem.eql(u8, x.name, name)) break l;
+            } else return error.UnknownLayer;
+            if (!routable[l]) return error.LayerWithoutTracks;
+            layers.set(l);
+        }
+        for (out, board.nets, skip, 0..) |*limit, net, sk, i| {
+            if (sk or limit.* != null or !matchesAny(rule.nets, net.name)) continue;
+            var pads: std.ArrayList(Limit.Pad) = .empty;
+            for (board.items) |x| if (x.net == i and x.kind == .pad and x.layers.intersectWith(layers).count() == 0) {
+                for (x.shapes) |shape| try pads.append(arena, .{ .box = shape.box(), .layers = x.layers });
+            };
+            limit.* = .{ .layers = layers, .stub_mm = rule.stub_mm, .pads = pads.items };
+        }
+    }
+    return out;
+}
+/// May the net have a track here, as far as `only_layers` goes?
+pub fn mayRun(s: *const Space, net: u16, node: u32) bool {
+    if (s.limits[net] == null) return true;
+    return s.mayRunAt(net, node / s.area, s.point(node), 0);
+}
+/// The same for any point, with `more` room round the pads.
+pub fn mayRunAt(s: *const Space, net: u16, layer: usize, p: Point, more: f64) bool {
+    const limit = &(s.limits[net] orelse return true);
+    if (limit.layers.isSet(layer)) return true;
+    const most = limit.stub_mm + more + 1e-6;
+    for (limit.pads) |pad| if (pad.layers.isSet(layer)) {
+        const x = @max(pad.box.x0 - p.x, p.x - pad.box.x1, 0);
+        const y = @max(pad.box.y0 - p.y, p.y - pad.box.y1, 0);
+        if (x * x + y * y <= most * most) return true;
+    };
+    return false;
+}
+/// Is this one of the layers the net's tracks belong on, not just next to pads?
+pub fn belongsOn(s: *const Space, net: u16, layer: usize) bool {
+    return s.routable[layer] and (if (s.limits[net]) |l| l.layers.isSet(layer) else true);
 }
 fn matchesAny(globs: []const []const u8, name: []const u8) bool {
     return for (globs) |g| {

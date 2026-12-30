@@ -162,6 +162,7 @@ const Check = struct {
         const class = b.nets[net].class;
         if (x.layer) |l| {
             if (!s.routable[l]) return false;
+            for (x.pts) |p| if (!s.mayRunAt(net, l, p, 2 * s.grid)) return false;
             if (x.half < s.width(net, .narrow) / 2 - 1e-6) return false;
             if (x.half < s.width(net, .full) / 2 - 1e-6) for (x.pts) |p| if (!c.nearPads(net, p, s.narrow_within[class])) return false;
         } else {

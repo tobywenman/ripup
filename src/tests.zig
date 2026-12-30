@@ -1260,6 +1260,107 @@ test "a net without room for bumps goes another way to get the right length" {
     }
 }
 
+test "a net only uses the layers it is limited to" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 60 40) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "U1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A"))
+        \\    (pad "2" smd rect (at 0 10) (size 0.4 0.4) (layers "F.Cu") (net "D_P")) (pad "3" smd rect (at 0 11) (size 0.4 0.4) (layers "F.Cu") (net "D_N"))
+        \\    (pad "4" smd rect (at 0 20) (size 0.6 0.6) (layers "F.Cu") (net "C")) (pad "5" smd rect (at 0 25) (size 0.6 0.6) (layers "F.Cu") (net "E")))
+        \\  (footprint "b" (layer "F.Cu") (at 40 10) (property "Reference" "U2") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A"))
+        \\    (pad "2" smd rect (at 0 10) (size 0.4 0.4) (layers "F.Cu") (net "D_P")) (pad "3" smd rect (at 0 11) (size 0.4 0.4) (layers "F.Cu") (net "D_N"))
+        \\    (pad "4" smd rect (at 0 20) (size 0.6 0.6) (layers "F.Cu") (net "C")) (pad "5" smd rect (at 0 25) (size 0.6 0.6) (layers "F.Cu") (net "E"))))
+    ;
+    const b = try loadBoard(a, source);
+    // The length asked for A takes bumps, and those have to stay on the layer too.
+    const match: []const ar.Config.Match = &.{.{ .nets = &.{"A"}, .from = "U1", .to = "U2", .within_mm = 0.1, .length_mm = 40 }};
+    const config: ar.Config = .{ .match = match, .only_layers = &.{
+        .{ .nets = &.{ "A", "E", "D_*" }, .layers = &.{"In2.Cu"} },
+        .{ .nets = &.{"*"}, .layers = &.{ "F.Cu", "B.Cu" } },
+    } };
+    var s = try ar.Space.init(a, &b, &config, null);
+    defer s.deinit();
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+    defer r.deinit();
+    const result = try r.run();
+    try testing.expectEqual(0, result.missing);
+    try testing.expectEqual(1, result.lengths.matched - result.pairs);
+    try testing.expectEqual(1, result.coupled);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+    const done = try loadBoard(a, out.written());
+    var inner: f64 = 0;
+    for (done.items) |x| if (x.kind == .track) {
+        if (std.mem.eql(u8, done.nets[x.net].name, "C")) {
+            try testing.expect(x.layers.isSet(0));
+            continue;
+        }
+        const pts = x.shapes[0].pts;
+        if (x.layers.isSet(2)) {
+            inner += pts[0].sub(pts[1]).len();
+            continue;
+        }
+        // Only the way from a pad to its via.
+        try testing.expect(x.layers.isSet(0));
+        for (pts) |p| try testing.expect(for (done.items) |pad| {
+            if (pad.kind == .pad and pad.net == x.net and pad.shapes[0].distance(p).d < 1.001) break true;
+        } else false);
+    };
+    try testing.expect(inner > 120);
+
+    // Taking it over keeps it, and with another layer asked for it has to go.
+    for ([_][]const u8{ "In2.Cu", "B.Cu" }, [_]ar.Resume.State{ .kept, .dropped }) |layer, state| {
+        const other: ar.Config = .{ .only_layers = &.{.{ .nets = &.{ "A", "E", "D_*" }, .layers = &.{layer} }} };
+        var t = try ar.Space.init(a, &b, &other, null);
+        defer t.deinit();
+        const from: ar.Resume = try .find(a, &t, &done);
+        for (from.routes, b.nets) |route, net| {
+            if (net.name.len > 0) try testing.expectEqual(if (std.mem.eql(u8, net.name, "C")) ar.Resume.State.kept else state, route.state);
+        }
+    }
+
+    // Names that aren't there are mistakes, and so are layers without tracks.
+    const wrong = [_]ar.Config.OnlyLayers{
+        .{ .nets = &.{"A"}, .layers = &.{"In7.Cu"} },
+        .{ .nets = &.{"A"}, .layers = &.{"In1.Cu"} },
+    };
+    for (wrong, [_]anyerror{ error.UnknownLayer, error.LayerWithoutTracks }) |o, e| {
+        const bad: ar.Config = .{ .only_layers = &.{o}, .layers = &.{.{ .name = "In1.Cu", .route = false }} };
+        try testing.expectError(e, ar.Space.init(a, &b, &bad, null));
+    }
+    const typo: ar.Config = .{ .only_layers = &.{.{ .nets = &.{"X*"}, .layers = &.{"F.Cu"} }} };
+    try testing.expectError(error.UnknownNet, ar.Space.checkNames(&b, &typo));
+    try testing.expectError(error.BadConfig, (ar.Config{ .only_layers = &.{.{ .nets = &.{"A"}, .layers = &.{} }} }).check());
+}
+
+test "a net stays open if there is no way on its layers, and the report says so" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = try loadBoard(a,
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 40 20) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (footprint "b" (layer "F.Cu") (at 30 10) (property "Reference" "J2") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")))
+        \\  (zone (layers "B.Cu") (keepout (tracks not_allowed) (vias allowed) (copperpour allowed)) (polygon (pts (xy 19 0) (xy 21 0) (xy 21 20) (xy 19 20)))))
+    );
+    for ([_]bool{ false, true }) |only| {
+        const config: ar.Config = .{ .max_rounds = 5, .only_layers = if (only) &.{.{ .nets = &.{"A"}, .layers = &.{"B.Cu"} }} else &.{} };
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+        defer r.deinit();
+        try testing.expectEqual(@as(usize, @intFromBool(only)), (try r.run()).missing);
+        const opens = try ar.Explain.find(testing.allocator, a, &b, b.items, &config, .{ .x = 0, .y = 0 });
+        try testing.expectEqual(1, opens.len);
+        try testing.expectEqual(@as(ar.Explain.Cause, if (only) .fixed else .none), opens[0].cause);
+        try testing.expectEqual(only, opens[0].limited);
+    }
+}
+
 test "a finished net is still finished after writing and loading it again" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

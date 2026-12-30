@@ -173,6 +173,20 @@ If connections are still missing at the end, Ripup tries small moves of these pa
 - `classes` keeps tracks from being narrowed further than this from the net's own pads. 0 means nowhere. A low limit can
   leave pads deep under a ball grid unconnected.
 
+### Nets on certain layers
+
+```zig
+.only_layers = .{ .{ .nets = .{ "DDR4_DQ?", "DDR4_DQS_?0" }, .layers = .{ "In2.Cu" }, .stub_mm = 1 } },
+```
+
+These nets only get tracks on the layers listed, for example to keep one byte of a memory together. Names may contain `*` and
+`?`, and the first entry that matches a net counts.
+
+- A pad on another layer may have a track there to a via, up to `stub_mm` from the pad's edge.
+- If there is no way on these layers, the connection stays open, and the output says if other layers would have helped.
+- Vias still go through all layers, and the other nets may use these layers too.
+- With `--resume`, new tracks of these nets on other layers are routed again. Tracks in the board itself stay as they are.
+
 ### From chip to chip
 
 ```zig

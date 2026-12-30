@@ -36,6 +36,8 @@ pub const Open = struct {
     neighbours: []const Neighbour = &.{},
     /// Nets whose new tracks are among them, the most common first.
     nets: []const u16 = &.{},
+    /// There is a way, but not on the layers that `only_layers` leaves the net.
+    limited: bool = false,
     /// A pad at that end.
     end_at: Point = .{ .x = 0, .y = 0 },
 };
@@ -121,6 +123,11 @@ pub fn findNet(a: std.mem.Allocator, arena: std.mem.Allocator, board: *const Boa
             const near = from.count <= back.count;
             const side = if (near) from else back;
             open.cause = cause;
+            if (s.limits[net]) |limit| {
+                s.limits[net] = null;
+                defer s.limits[net] = limit;
+                open.limited = (try flood(a, s, net, items, mine, here, there)).reached;
+            }
             open.end = try nameEnd(arena, items, mine, if (near) here else there);
             open.gets_mm = side.far;
             open.neighbours = try neighbours(a, arena, s, net, items, mine, if (near) here else there, side.places, fixed);
@@ -214,7 +221,7 @@ fn flood(a: std.mem.Allocator, s: *const Space, net: u16, items: []const Item, m
             if (mayGo(s, net, m)) {
                 state[m] = .seen;
                 try todo.append(a, m);
-            } else if (i < 8 and places.items.len < most_places) try places.append(a, .{ .node = m, .kind = kindAt(s, net, m) });
+            } else if (i < 8 and s.mayRun(net, m) and places.items.len < most_places) try places.append(a, .{ .node = m, .kind = kindAt(s, net, m) });
         }
     }
     out.count = todo.items.len;
@@ -226,7 +233,7 @@ fn kindAt(s: *const Space, net: u16, node: u32) usize {
 }
 fn mayGo(s: *const Space, net: u16, node: u32) bool {
     const o = s.own[kindAt(s, net, node)][node];
-    return o == 0 or o == net;
+    return (o == 0 or o == net) and s.mayRun(net, node);
 }
 
 /// What stands at these places: new tracks before fixed copper, and the most common first.
@@ -339,6 +346,7 @@ pub fn print(board: *const Board, config: *const Config, opens: []const Open) vo
                 std.debug.print("    closed in at {s} by {s}. A track gets {d:.1} mm far. Around it:", .{ o.end, if (o.cause == .fixed) "parts and fixed copper alone" else "other nets' new tracks", o.gets_mm });
                 for (o.neighbours, 0..) |n, i| std.debug.print("{s} {s} ({d:.2} mm away)", .{ if (i > 0) "," else "", n.name, n.distance });
                 std.debug.print("\n", .{});
+                if (o.limited) std.debug.print("    there would be a way on other layers, but only_layers rules them out for this net\n", .{});
             },
         }
     }

@@ -57,6 +57,15 @@ pub const Order = struct {
     stub_mm: f64 = 1,
 };
 
+/// Nets whose tracks have to stay on certain layers, such as the wires of one byte of a memory. If
+/// there is no way there, the connection stays open.
+pub const OnlyLayers = struct {
+    nets: []const []const u8,
+    layers: []const []const u8,
+    /// A pad on another layer may have a track there to a via, up to this far from the pad's edge.
+    stub_mm: f64 = 1,
+};
+
 /// Parts that may be moved a little if that makes room for a missing connection.
 pub const Movable = struct {
     /// References, such as "R*" or "C12". Locked parts never move.
@@ -86,6 +95,8 @@ small_vias: bool = true,
 neck_cost: f32 = 4,
 /// Overrides per layer. Others cost 1; "power" layers carry no tracks unless listed here.
 layers: []const Layer = &.{},
+/// Nets that may only use some of the layers. The first entry that matches a net counts.
+only_layers: []const OnlyLayers = &.{},
 /// Overrides per net class.
 classes: []const Class = &.{},
 /// How to tell differential pairs. They run side by side at the width and gap of their net
@@ -180,6 +191,7 @@ pub fn check(c: Config) !void {
         if (m.within_ps) |v| if (!(v >= 0)) return error.BadConfig;
     }
     for (c.order) |o| if (o.parts.len < 2 or !(o.stub_mm >= 0)) return error.BadConfig;
+    for (c.only_layers) |o| if (o.nets.len == 0 or o.layers.len == 0 or !(o.stub_mm >= 0)) return error.BadConfig;
     for (c.movable) |m| if (!(m.within_mm >= 0 and m.near_mm > 0)) return error.BadConfig;
     // The A* estimate assumes that no layer is cheaper than 1.
     for (c.layers) |l| if (l.cost < 1) return error.BadConfig;

@@ -496,7 +496,7 @@ fn planOnce(t: *Tuner, random: std.Random, x: Unit) ?Plan {
     const node = layer * s.area + @as(u32, @intFromFloat(gy)) * s.w + @as(u32, @intFromFloat(gx));
     if (x.nets.len == 1) {
         const o = s.own[s.trackKind(x.nets[0], .full)][node];
-        if (!s.routable[layer] or (o != 0 and o != x.nets[0])) return null;
+        if (!s.belongsOn(x.nets[0], layer) or (o != 0 and o != x.nets[0])) return null;
     }
     return .{ .node = node, .at = on, .radius = off[0] };
 }
@@ -1102,7 +1102,8 @@ fn bump(t: *Tuner, net: u16, p: *Path, i: usize, height: f64, need: f64) !Added 
     const s = t.r.s;
     const stroke = p.way.items[i];
     const none: Added = .{ .length = 0, .next = i + 1 };
-    if (stroke.layer == null) return none;
+    // Next to a pad on another layer there is only room for the way to a via.
+    if (stroke.layer == null or !s.belongsOn(net, stroke.layer.?)) return none;
     const from = stroke.pts[0];
     const total = stroke.pts[1].sub(from).len();
     if (total < 0.3) return none;
