@@ -1259,3 +1259,47 @@ test "a net without room for bumps goes another way to get the right length" {
         try testing.expect(length > 34 and length < 38.2);
     }
 }
+
+test "a finished net is still finished after writing and loading it again" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The first ends just inside its pad and meets the via off its middle. The second has one
+    // end of many short fixed tracks.
+    var fixed: std.Io.Writer.Allocating = .init(a);
+    for (0..60) |i| try fixed.writer.print("(segment (start {d} 25) (end {d} 25) (width 0.25) (layer \"F.Cu\") (net \"B\"))\n", .{ 10 + 0.1 * @as(f64, @floatFromInt(i)), 10 + 0.1 * @as(f64, @floatFromInt(i + 1)) });
+    const head = try std.fmt.allocPrint(a,
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "J1") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "F.Cu") (net "A")) (pad "2" smd rect (at 0 15) (size 0.6 0.6) (layers "F.Cu") (net "B")))
+        \\  (footprint "b" (layer "B.Cu") (at 30 10) (property "Reference" "J2") (pad "1" smd rect (at 0 0) (size 0.6 0.6) (layers "B.Cu") (net "A")) (pad "2" smd rect (at 0 15) (size 0.6 0.6) (layers "B.Cu") (net "B")))
+        \\  {s}
+    , .{fixed.written()});
+    const b = try loadBoard(a, try std.mem.concat(a, u8, &.{ head, ")" }));
+    var before = try loadBoard(a, try std.mem.concat(a, u8, &.{
+        head,
+        \\  (segment (start 10.25 10) (end 10.35 10) (width 0.25) (layer "F.Cu") (net "A"))
+        \\  (segment (start 10.35 10) (end 20 10) (width 0.25) (layer "F.Cu") (net "A"))
+        \\  (via (at 20.1 10.1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "A"))
+        \\  (segment (start 20.1 10.1) (end 30 10) (width 0.25) (layer "B.Cu") (net "A")))
+    }));
+    const config: ar.Config = .{ .fit_share = 0, .match = &.{.{ .nets = &.{ "A", "B" }, .from = "J1", .to = "J2", .length_mm = 22 }} };
+    for (0..3) |pass| {
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        const from: ar.Resume = try .find(a, &s, &before);
+        for (from.routes, b.nets) |route, net| if (net.name.len > 0) {
+            const new = pass == 0 and std.mem.eql(u8, net.name, "B");
+            try testing.expectEqual(@as(ar.Resume.State, if (new) .new else .kept), route.state);
+        };
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+        defer r.deinit();
+        r.resumed = &from;
+        const result = try r.run();
+        try testing.expectEqual(0, result.missing);
+        try testing.expectEqual(2, result.lengths.compared);
+        var out: std.Io.Writer.Allocating = .init(a);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+        before = try loadBoard(a, out.written());
+    }
+}

@@ -759,13 +759,22 @@ fn traceWith(t: *Tuner, net: u16, from: usize, to: usize, loose: bool) !void {
             last = k;
         }
     };
-    for (places.items, terms.len..) |q, k| {
+    const ends_on = try a.alloc(?usize, places.items.len);
+    const reached = try a.alloc(bool, terms.len);
+    @memset(reached, false);
+    for (places.items, ends_on) |q, *term| {
+        term.* = t.terminalAt(net, q.at, q.layer);
+        if (term.*) |i| reached[i] = true;
+    }
+    for (places.items, ends_on, terms.len..) |q, on, k| {
         // How far the copper of what ends here reaches.
         var reach: f64 = 0;
         if (loose) for (pieces.items) |x| if (x.layer == null or x.layer.? == q.layer) for (x.pts) |p| {
             if (q.at.sub(p).len() < near) reach = @max(reach, x.half);
         };
-        const term = t.terminalAt(net, q.at, q.layer) orelse t.terminalNear(net, q.at, q.layer, reach) orelse continue;
+        const term = on orelse t.terminalNear(net, q.at, q.layer, reach) orelse continue;
+        // Where a track does end on the pad, stopping short of it would cut off that end.
+        if (on == null and reached[term]) continue;
         try edges.append(a, .{ .a = term, .b = k, .length = try t.leadIn(terms[term], q.at, q.layer), .piece = null });
     }
 
@@ -891,20 +900,33 @@ fn leadIn(t: *Tuner, term: Space.Terminal, at: Point, layer: usize) !f64 {
     }
     // Any two places on the same piece are joined along it. Pieces that touch share a place,
     // as an end of one lies on the other.
+    var on: std.ArrayList(u32) = .empty; // the places on each piece, one piece after the other
+    defer on.deinit(t.a);
+    const ends = try t.a.alloc(usize, term.items.len);
+    defer t.a.free(ends);
+    for (term.items, ends) |item, *end| {
+        for (spots.items, 0..) |x, i| if (touches(item, x.at, x.layer)) try on.append(t.a, @intCast(i));
+        end.* = on.items.len;
+    }
     var again = true;
     while (again) {
         again = false;
-        for (term.items) |item| for (spots.items) |x| {
-            if (x.dist == std.math.inf(f64) or !touches(item, x.at, x.layer)) continue;
-            for (spots.items) |*y| {
-                if (!touches(item, y.at, y.layer)) continue;
-                const d = x.dist + x.at.sub(y.at).len() * s.pace[x.layer] + @abs(s.board.depths[x.layer] - s.board.depths[y.layer]) * s.via_pace;
-                if (d < y.dist - 1e-9) {
-                    y.dist = d;
-                    again = true;
+        var start: usize = 0;
+        for (ends) |end| {
+            defer start = end;
+            for (on.items[start..end]) |i| {
+                const x = spots.items[i];
+                if (x.dist == std.math.inf(f64)) continue;
+                for (on.items[start..end]) |j| {
+                    const y = &spots.items[j];
+                    const d = x.dist + x.at.sub(y.at).len() * s.pace[x.layer] + @abs(s.board.depths[x.layer] - s.board.depths[y.layer]) * s.via_pace;
+                    if (d < y.dist - 1e-9) {
+                        y.dist = d;
+                        again = true;
+                    }
                 }
             }
-        };
+        }
     }
     var best = std.math.inf(f64);
     for (spots.items) |x| if (x.pad) {

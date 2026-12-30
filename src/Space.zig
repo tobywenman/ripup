@@ -31,12 +31,11 @@ pub const Kind = struct {
 pub const Pour = struct { net: u16, kind: usize, cells: []Cell, terminal: []u16 };
 pub const Cell = enum(u8) { none, pour, pad };
 /// Copper that is already in one piece, as grid nodes.
-const most_items = 40;
 pub const Terminal = struct {
     nodes: []const u32,
     /// References of the parts whose pads these are.
     parts: []const []const u8 = &.{},
-    /// The copper it is made of, unless there is a lot of it.
+    /// The copper it is made of.
     items: []const Board.Item = &.{},
 };
 pub const Order = struct { stops: []const u32 = &.{}, stub_mm: f64 = 0 };
@@ -764,13 +763,13 @@ fn findTerminals(s: *Space, arena: std.mem.Allocator) !void {
             for (mine.items, group) |item, ig| if (ig == g) {
                 try s.addNodes(arena, &nodes, item);
                 if (item.kind == .pad) try parts.append(arena, item.part);
-                if (items.items.len <= most_items) try items.append(arena, item);
+                try items.append(arena, item);
             };
             if (nodes.items.len == 0) continue;
             try terms.append(arena, .{
                 .nodes = nodes.items,
                 .parts = parts.items,
-                .items = if (items.items.len <= most_items) items.items else &.{},
+                .items = items.items,
             });
         }
         out.* = terms.items;
