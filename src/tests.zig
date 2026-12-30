@@ -1404,3 +1404,44 @@ test "a finished net is still finished after writing and loading it again" {
         before = try loadBoard(a, out.written());
     }
 }
+
+test "a pad only counts as joined to a pour where its spokes end in it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Two pads close together. Fixed tracks keep the pour away from the first one's spokes, or
+    // all but one, or none.
+    const all = [_][]const u8{
+        \\(segment (start 8.9 8) (end 8.9 12) (width 0.2) (layer "F.Cu") (net "X"))
+        \\(segment (start 8.9 8) (end 10.35 8) (width 0.2) (layer "F.Cu") (net "X"))
+        ,
+        \\(segment (start 8.9 12) (end 10.35 12) (width 0.2) (layer "F.Cu") (net "X"))
+        ,
+        "",
+    };
+    for (0..3) |case| {
+        const b = try loadBoard(a, try std.fmt.allocPrint(a,
+            \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            \\  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+            \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "U1") (pad "1" smd roundrect (at 0 0) (size 0.3 3) (layers "F.Cu") (roundrect_rratio 0.25) (net "GND"))
+            \\    (pad "2" smd roundrect (at 0.5 0) (size 0.3 3) (layers "F.Cu") (roundrect_rratio 0.25) (net "GND")))
+            \\  (zone (net "GND") (layers "F.Cu") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.3)) (polygon (pts (xy 1 1) (xy 29 1) (xy 29 19) (xy 1 19))))
+            \\  {s}{s})
+        , .{ if (case < 2) all[0] else "", if (case == 0) all[1] else "" }));
+        const config: ar.Config = .{};
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+        defer r.deinit();
+        const result = try r.run();
+        try testing.expectEqual(0, result.missing);
+        const net = b.items[0].net;
+        // Only the first pad of the first case needs a track of its own, to the other pad or the pour.
+        try testing.expectEqual(@as(usize, @intFromBool(case == 0)), result.links[net].len);
+        for (result.links[net]) |link| {
+            var ends: usize = 0;
+            for ([_]u32{ link.nodes[0], link.nodes[link.nodes.len - 1] }) |n| ends += @intFromBool(b.items[0].shapes[0].contains(s.point(n)));
+            try testing.expectEqual(1, ends);
+        }
+    }
+}

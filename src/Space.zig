@@ -28,8 +28,39 @@ pub const Kind = struct {
 };
 /// The net's copper areas. `cells` and `terminal` are per node; `terminal` is the index
 /// of the net's terminal there plus one, or 0.
-pub const Pour = struct { net: u16, kind: usize, cells: []Cell, terminal: []u16 };
-pub const Cell = enum(u8) { none, pour, pad };
+pub const Pour = struct {
+    net: u16,
+    kind: usize,
+    cells: []Cell,
+    terminal: []u16,
+    /// In the order of their pads.
+    spokes: []Spoke = &.{},
+    /// Their numbers, in the order of their tips.
+    by_tip: []const u32 = &.{},
+
+    pub fn spokesOf(p: Pour, terminal: usize) []const Spoke {
+        const range = std.sort.equalRange(Spoke, p.spokes, terminal, struct {
+            fn f(x: usize, y: Spoke) std.math.Order {
+                return std.math.order(x, y.terminal);
+            }
+        }.f);
+        return p.spokes[range[0]..range[1]];
+    }
+    pub fn spokesAt(p: Pour, tip: u32) []const u32 {
+        const Key = struct { spokes: []const Spoke, tip: u32 };
+        const range = std.sort.equalRange(u32, p.by_tip, Key{ .spokes = p.spokes, .tip = tip }, struct {
+            fn f(x: Key, y: u32) std.math.Order {
+                return std.math.order(x.tip, x.spokes[y].tip);
+            }
+        }.f);
+        return p.by_tip[range[0]..range[1]];
+    }
+};
+/// Joins a pad to the pour across the gap round it. KiCad leaves it out if it doesn't end in the
+/// pour, so it only counts while no track is in its way or at its tip.
+pub const Spoke = struct { item: u32, terminal: usize = 0, tip: u32, way: []const u32 };
+/// A `tip` is a part of the pour where a spoke ends.
+pub const Cell = enum(u8) { none, pour, tip, pad };
 /// Copper that is already in one piece, as grid nodes.
 pub const Terminal = struct {
     nodes: []const u32,
@@ -93,7 +124,7 @@ pair_kind: []const usize,
 lead_kind: []const usize,
 /// How far from its pads a net may be narrowed, per net class.
 narrow_within: []const f64,
-pours: []const Pour,
+pours: []Pour,
 terminals: []const []const Terminal,
 /// Per net: the terminals to visit in turn, if that was asked for.
 orders: []const Order = &.{},
@@ -342,7 +373,7 @@ fn build(arena: std.mem.Allocator, board: *const Board, config: *const Config, o
     };
     try s.markOutside(arena);
     s.markCopper();
-    for (s.pours) |p| s.markPour(p);
+    for (pours.items) |*p| p.spokes = try s.markPour(arena, p.*);
     try s.findTerminals(arena);
     return s;
 }
@@ -676,7 +707,7 @@ fn markCopper(s: Space) void {
     }
 }
 
-fn markPour(s: Space, pour: Pour) void {
+fn markPour(s: Space, arena: std.mem.Allocator, pour: Pour) ![]Spoke {
     const kind = s.kinds[pour.kind];
     const b = s.board;
     for (b.zones) |z| if (z.net == pour.net) {
@@ -696,12 +727,14 @@ fn markPour(s: Space, pour: Pour) void {
     for (b.zones) |other| if (other.net != pour.net) {
         for (b.zones) |z| if (z.net == pour.net and z.priority < other.priority) {
             const both = z.layers.intersectWith(other.layers);
-            if (both.count() > 0) s.paint(pour, both, .{ .pts = other.outline }, kind.r + @max(kind.clearance, other.clearance), .none, .none);
+            if (both.count() > 0) s.paint(pour, both, .{ .pts = other.outline }, kind.r + @max(kind.clearance, other.clearance), .none);
         };
     };
-    // Pads joined by thermal spokes: clear a gap round each, then draw the spokes.
-    for ([_]enum { gaps, spokes, pads }{ .gaps, .spokes, .pads }) |step| {
-        for (b.items) |item| if (item.net == pour.net and item.kind == .pad) {
+    const Ray = struct { item: u32, layer: usize, from: Point, to: Point };
+    var rays: std.ArrayList(Ray) = .empty;
+    // Pads joined by thermal spokes get a gap round them.
+    for ([_]enum { gaps, pads }{ .gaps, .pads }) |step| {
+        for (b.items, 0..) |item, k| if (item.net == pour.net and item.kind == .pad) {
             var l = item.layers.iterator(.{});
             while (l.next()) |layer| {
                 var only: Board.LayerSet = .empty;
@@ -709,22 +742,39 @@ fn markPour(s: Space, pour: Pour) void {
                 const z = for (b.zones) |z| {
                     if (z.net == pour.net and z.layers.isSet(layer) and geom.insidePolygon(z.outline, item.pos)) break z;
                 } else continue;
+                if (step == .pads) {
+                    // A track has to end on the copper, and `near` takes in a little more at round ends.
+                    for (item.shapes) |shape| {
+                        var it = s.near(shape, s.grid / 1000);
+                        while (it.next()) |i| if (shape.contains(s.point(i))) {
+                            pour.cells[layer * s.area + i] = .pad;
+                        };
+                    }
+                    continue;
+                }
                 const join: Board.PourJoin = item.join orelse switch (z.join) {
                     .none => .none,
                     .solid => .solid,
                     .thermal => .thermal,
                     .thermal_holes_only => if (item.hole != null) .thermal else .solid,
                 };
-                switch (step) {
-                    .gaps => if (join != .solid) for (item.shapes) |shape| s.paint(pour, only, shape, z.thermal_gap + kind.r, .none, .none),
-                    .spokes => if (join == .thermal) {
-                        // Long enough for either side of the pad; the pour swallows the rest.
-                        const n = @max(item.size.x, item.size.y) / 2 + z.thermal_gap + kind.r + s.grid;
-                        for ([_]Point{ .{ .x = n, .y = 0 }, .{ .x = -n, .y = 0 }, .{ .x = 0, .y = n }, .{ .x = 0, .y = -n } }) |end|
-                            s.paint(pour, only, .{ .pts = &.{ item.pos, item.pos.add(end.rotate(item.angle + item.spoke_angle)) } }, s.grid * 0.75, .pour, .pour);
-                    },
-                    .pads => for (item.shapes) |shape| s.paint(pour, only, shape, s.grid / 1000, .pad, .pad),
-                }
+                if (join != .solid) for (item.shapes) |shape| s.paint(pour, only, shape, z.thermal_gap + kind.r, .none);
+                if (join == .thermal) for (0..4) |side| {
+                    const way = (Point{ .x = 1, .y = 0 }).rotate(item.angle + item.spoke_angle + 90 * @as(f64, @floatFromInt(side)));
+                    // From the edge of the pad to where the pour begins.
+                    var n = @max(item.size.x, item.size.y);
+                    while (n > 0 and !for (item.shapes) |shape| {
+                        if (shape.distance(item.pos.add(.{ .x = way.x * n, .y = way.y * n })).d < 1e-6) break true;
+                    } else false) n -= s.grid / 4;
+                    const from = @max(0, n);
+                    const to = from + z.thermal_gap + kind.r + s.grid / 2;
+                    try rays.append(arena, .{
+                        .item = @intCast(k),
+                        .layer = layer,
+                        .from = item.pos.add(.{ .x = way.x * from, .y = way.y * from }),
+                        .to = item.pos.add(.{ .x = way.x * to, .y = way.y * to }),
+                    });
+                };
             }
         };
     }
@@ -736,14 +786,39 @@ fn markPour(s: Space, pour: Pour) void {
             c.* = .none;
         };
     }
+    var spokes: std.ArrayList(Spoke) = .empty;
+    next: for (rays.items) |ray| {
+        var best: struct { d: f64 = std.math.inf(f64), node: u32 = 0 } = .{};
+        var it = s.near(.{ .pts = &.{ray.to} }, s.grid * 0.75);
+        while (it.next()) |i| {
+            const node: u32 = @intCast(ray.layer * s.area + i);
+            const d = s.point(i).sub(ray.to).len();
+            if (d < best.d and (pour.cells[node] == .pour or pour.cells[node] == .tip)) best = .{ .d = d, .node = node };
+        }
+        if (best.d == std.math.inf(f64)) continue;
+        var way: std.ArrayList(u32) = .empty;
+        const along = ray.to.sub(ray.from);
+        const steps: usize = @intFromFloat(@ceil(along.len() / s.grid * 2));
+        for (0..steps + 1) |i| {
+            const f = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(@max(1, steps)));
+            const x = clampIndex((ray.from.x + along.x * f - s.origin.x) / s.grid + 0.5, s.w);
+            const y = clampIndex((ray.from.y + along.y * f - s.origin.y) / s.grid + 0.5, s.h);
+            const node: u32 = @intCast(ray.layer * s.area + y * s.w + x);
+            const o = s.own[pour.kind][node];
+            if (o != 0 and o != pour.net) continue :next;
+            if (way.items.len == 0 or way.getLast() != node) try way.append(arena, node);
+        }
+        pour.cells[best.node] = .tip;
+        try spokes.append(arena, .{ .item = ray.item, .tip = best.node, .way = way.items });
+    }
+    return spokes.items;
 }
-fn paint(s: Space, pour: Pour, layers: Board.LayerSet, shape: Shape, reach: f64, on_empty: Cell, on_pour: Cell) void {
+fn paint(s: Space, pour: Pour, layers: Board.LayerSet, shape: Shape, reach: f64, cell: Cell) void {
     var it = s.near(shape, reach);
     while (it.next()) |i| {
         var l = layers.iterator(.{});
         while (l.next()) |layer| {
-            const c = &pour.cells[layer * s.area + i];
-            c.* = if (c.* == .none) on_empty else on_pour;
+            pour.cells[layer * s.area + i] = cell;
         }
     }
 }
@@ -797,6 +872,30 @@ fn findTerminals(s: *Space, arena: std.mem.Allocator) !void {
     for (s.pours) |p| for (all[p.net], 1..) |t, i| for (t.nodes) |node| {
         p.terminal[node] = @intCast(i);
     };
+    for (s.pours) |*p| try s.sortSpokes(arena, p, all[p.net]);
+}
+fn sortSpokes(s: *const Space, arena: std.mem.Allocator, p: *Pour, terms: []const Terminal) !void {
+    for (p.spokes) |*x| {
+        const pad = s.board.items[x.item];
+        x.terminal = for (terms, 1..) |t, i| {
+            if (for (t.items) |y| {
+                if (y.kind == .pad and y.shapes.ptr == pad.shapes.ptr) break true;
+            } else false) break i;
+        } else 0;
+    }
+    std.mem.sort(Spoke, p.spokes, {}, struct {
+        fn f(_: void, x: Spoke, y: Spoke) bool {
+            return x.terminal < y.terminal;
+        }
+    }.f);
+    const by_tip = try arena.alloc(u32, p.spokes.len);
+    for (by_tip, 0..) |*x, i| x.* = @intCast(i);
+    std.mem.sort(u32, by_tip, @as([]const Spoke, p.spokes), struct {
+        fn f(spokes: []const Spoke, x: u32, y: u32) bool {
+            return spokes[x].tip < spokes[y].tip;
+        }
+    }.f);
+    p.by_tip = by_tip;
 }
 fn findOrders(s: *const Space, arena: std.mem.Allocator) ![]const Order {
     const out = try arena.alloc(Order, s.terminals.len);

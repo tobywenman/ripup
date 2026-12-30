@@ -943,15 +943,27 @@ pub const Worker = struct {
                 switch (pour.cells[next]) {
                     .none => continue,
                     .pad => {},
-                    .pour => if (r.users[pour.kind][next] > 0) continue,
+                    .pour, .tip => if (r.users[pour.kind][next] > 0) continue,
                 }
                 w.setLabel(next, l);
                 try piece.nodes.append(a, next);
             }
+            if (pour.cells[node] == .tip) for (pour.spokesAt(node)) |k| {
+                const spoke = pour.spokes[k];
+                if (spoke.terminal == 0 or opened[spoke.terminal - 1] or !r.spokeHolds(pour, spoke)) continue;
+                for (s.terminals[pour.net][spoke.terminal - 1].nodes) |other| if (w.labelOf(other) == null) {
+                    w.setLabel(other, l);
+                    try piece.nodes.append(a, other);
+                };
+            };
             // Reaching a plated hole gives access to the other layers.
             const t = pour.terminal[node];
             if (t == 0 or opened[t - 1]) continue;
             opened[t - 1] = true;
+            for (pour.spokesOf(t)) |spoke| if (w.labelOf(spoke.tip) == null and r.spokeHolds(pour, spoke)) {
+                w.setLabel(spoke.tip, l);
+                try piece.nodes.append(a, spoke.tip);
+            };
             for (s.terminals[pour.net][t - 1].nodes) |other| if (w.labelOf(other) == null) {
                 w.setLabel(other, l);
                 try piece.nodes.append(a, other);
@@ -1525,6 +1537,15 @@ pub fn wayOf(r: *Router, a: std.mem.Allocator, net: u16) ![]const Stroke {
     try r.strokesOf(net, &r.strokes);
     r.ripUpOne(net);
     return a.dupe(Stroke, r.strokes.items);
+}
+
+/// Is no other net's track in the way of a spoke, or where it ends?
+fn spokeHolds(r: *const Router, pour: Space.Pour, spoke: Space.Spoke) bool {
+    const users = r.users[pour.kind];
+    if (users[spoke.tip] > 0) return false;
+    return for (spoke.way) |node| {
+        if (users[node] > 0) break false;
+    } else true;
 }
 
 /// Nets that can't be connected even while no other net is in the way.
