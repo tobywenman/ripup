@@ -1445,3 +1445,127 @@ test "a pad only counts as joined to a pour where its spokes end in it" {
         }
     }
 }
+
+/// K(k) of an elliptic integral, by the arithmetic-geometric mean.
+fn ellipticK(k: f64) f64 {
+    var a: f64 = 1;
+    var b = @sqrt(1 - k * k);
+    for (0..20) |_| {
+        const c = (a + b) / 2;
+        b = @sqrt(a * b);
+        a = c;
+    }
+    return std.math.pi / (2 * a);
+}
+
+test "impedance and coupling of tracks" {
+    // Published values for thin strips on a surface.
+    try testing.expectApproxEqRel(126.5, ar.Line.alone(.{ .surface = true, .er = 1, .thickness = 0, .h = 1 }, 1).ohm, 0.005);
+    try testing.expectApproxEqRel(49.5, ar.Line.alone(.{ .surface = true, .er = 9.8, .thickness = 0, .h = 1 }, 1).ohm, 0.01);
+    // Between two planes there is an exact solution (Cohn).
+    const spot: ar.Line.Place = .{ .surface = false, .er = 4, .thickness = 0, .h = 0.5, .h2 = 0.5 };
+    const tanh = std.math.tanh;
+    const quarter: f64 = std.math.pi / 2.0;
+    const k = tanh(quarter * 0.4);
+    const single = ar.Line.alone(spot, 0.4);
+    try testing.expectApproxEqRel(30 * std.math.pi / 2.0 * ellipticK(@sqrt(1 - k * k)) / ellipticK(k), single.ohm, 0.003);
+    try testing.expectApproxEqRel(0.299792458 / 2.0, single.speed, 1e-6);
+    const ke = tanh(quarter * 0.4) * tanh(quarter * 0.7);
+    const ko = tanh(quarter * 0.4) / tanh(quarter * 0.7);
+    const even = ellipticK(@sqrt(1 - ke * ke)) / ellipticK(ke);
+    const odd = ellipticK(@sqrt(1 - ko * ko)) / ellipticK(ko);
+    const c = ar.Line.coupling(spot, 0.4, 0.4, 0.7);
+    try testing.expectApproxEqRel((even - odd) / (even + odd) / 2, c.back, 0.01);
+    // With the same material all round, both directions cancel.
+    try testing.expectApproxEqAbs(0, c.ahead, 1e-9);
+}
+
+const two_tracks =
+    \\(kicad_pcb (version 20260206) (general (thickness 1))
+    \\ (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+    \\ (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.001)) (layer "d" (type "core") (thickness 0.2) (epsilon_r 4.3) (loss_tangent 0))
+    \\  (layer "B.Cu" (type "copper") (thickness 0.001))))
+    \\ (gr_rect (start -5 -5) (end 65 5) (layer "Edge.Cuts"))
+    \\ (zone (net "GND") (layer "B.Cu") (polygon (pts (xy -5 -5) (xy 65 -5) (xy 65 5) (xy -5 5))))
+    \\ (footprint "a" (layer "F.Cu") (at 0 0) (property "Reference" "A")
+    \\  (pad "1" smd circle (at 0 0) (size 0.2 0.2) (layers "F.Cu") (net "loud")) (pad "2" smd circle (at 0 0.5) (size 0.2 0.2) (layers "F.Cu") (net "still")))
+    \\ (footprint "b" (layer "F.Cu") (at 60 0) (property "Reference" "B")
+    \\  (pad "1" smd circle (at 0 0) (size 0.2 0.2) (layers "F.Cu") (net "loud")) (pad "2" smd circle (at 0 0.5) (size 0.2 0.2) (layers "F.Cu") (net "still")))
+    \\ (segment (start 0 0) (end 60 0) (width 0.3) (layer "F.Cu") (net "loud"))
+    \\ (segment (start 60 0.5) (end 0 0.5) (width 0.3) (layer "F.Cu") (net "still")))
+;
+fn arrival(x: []const f32, v: f64) f64 {
+    return for (x[0 .. x.len - 1], x[1..], 0..) |a, b, i| {
+        if ((a < v) != (b < v)) break @as(f64, @floatFromInt(i)) + (v - a) / (b - a);
+    } else std.math.inf(f64);
+}
+
+test "signals on two tracks" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const board = try ar.Board.load(a, two_tracks, try ar.Rules.parse(a, try read(a, "testdata/pmod_hub75/pmod_hub75.kicad_pro")));
+    const spot: ar.Line.Place = .{ .surface = true, .er = 4.3, .thickness = 0.001, .h = 0.2 };
+    const line = ar.Line.alone(spot, 0.3);
+    const flight = 60 / line.speed;
+
+    const Group = ar.Sim.Config.Group;
+    var groups = [_]Group{
+        .{ .name = "loud", .nets = &.{"loud"}, .mbps = 500, .toggle = &.{"*"}, .driver = .{ .part = "A", .ohm = line.ohm, .high = 1, .rise_ps = 100 }, .loads = &.{.{ .part = "B" }} },
+        .{ .name = "still", .nets = &.{"still"}, .mbps = 500, .toggle = &.{"*"}, .driver = .{ .part = "A", .ohm = line.ohm, .high = 1e-9, .rise_ps = 100 }, .loads = &.{ .{ .part = "B", .ohm = line.ohm }, .{ .part = "A" } } },
+    };
+    const config: ar.Sim.Config = .{ .groups = &groups, .bits = 32, .step_ps = 0.5 };
+
+    // The driver matches the line, so an open end shows the whole swing at once and nothing comes back.
+    var r = try ar.Sim.run(a, &board, &config);
+    try testing.expectEqual(0, r.missing.len);
+    try testing.expectEqual(3, r.eyes.len);
+    const loud = r.quiet[0];
+    try testing.expectApproxEqAbs(0, loud.low, 0.01);
+    try testing.expectApproxEqAbs(1, loud.high, 0.01);
+    // Half of the first edge is there after half the rise time.
+    try testing.expectApproxEqAbs(50 + flight, 0.5 * arrival(loud.samples, 0.5), 1);
+    // Without neighbours the other track is silent.
+    try testing.expect(r.quiet[1].high < 1e-6 and r.quiet[2].high < 1e-6);
+
+    // Matched at both ends: half the swing.
+    groups[0].loads = &.{.{ .part = "B", .ohm = line.ohm }};
+    r = try ar.Sim.run(a, &board, &config);
+    try testing.expectApproxEqAbs(0.5, r.quiet[0].high, 0.01);
+    // At the near end, crosstalk stays at a level. At the far end it is a pulse as steep as the edge.
+    const c = ar.Line.coupling(spot, 0.3, 0.3, 0.5);
+    var near: f64 = 0;
+    var far: f64 = 0;
+    for (r.eyes[1..]) |e| if (std.mem.eql(u8, e.part, "A")) {
+        near = e.high;
+    } else {
+        far = e.low;
+    };
+    try testing.expectApproxEqRel(0.5 * c.back, near, 0.03);
+    // The steepest part of the edge is 1.5 times the mean.
+    try testing.expectApproxEqRel(0.5 * c.ahead * 60 * 1.5 / 100, far, 0.03);
+
+    // A low resistance pulls towards its voltage.
+    groups[0].loads = &.{.{ .part = "B", .ohm = line.ohm / 2, .v = 1 }};
+    r = try ar.Sim.run(a, &board, &config);
+    try testing.expectApproxEqAbs(2.0 / 3.0, r.quiet[0].low, 0.01);
+    try testing.expectApproxEqAbs(1, r.quiet[0].high, 0.01);
+
+    // A mask that is too large is noticed, and so is a wire that is cut.
+    groups[0].mask_v = 0.9;
+    r = try ar.Sim.run(a, &board, &config);
+    try testing.expect(!r.eyes[0].ok and r.eyes[1].ok);
+    const cut = try std.mem.replaceOwned(u8, a, two_tracks, "(start 0 0) (end 60 0)", "(start 0 0) (end 50 0)");
+    const broken = try ar.Board.load(a, cut, board.rules);
+    r = try ar.Sim.run(a, &broken, &config);
+    try testing.expectEqual(1, r.missing.len);
+}
+
+test "example of a simulation" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: std.zon.parse.Diagnostics = undefined;
+    const config = try ar.Sim.Config.parse(a, try a.dupeSentinel(u8, try read(a, "config/ddr4_write.zon"), 0), &diag);
+    try config.check();
+}

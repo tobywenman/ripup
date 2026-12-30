@@ -8,15 +8,59 @@ const usage =
     \\  ripup strip <board.kicad_pcb> <out.kicad_pcb>
     \\  ripup route <board.kicad_pcb> <out.kicad_pcb> [settings.zon] [--resume <old_out.kicad_pcb>]
     \\  ripup explain <board.kicad_pcb> <out.kicad_pcb> [settings.zon]
+    \\  ripup simulate <board.kicad_pcb> <signals.zon> [eyes.svg]
     \\
     \\strip removes tracks and vias, except locked ones.
     \\route keeps the tracks that are already there and adds the missing ones.
     \\--resume starts from the tracks of an earlier result. The board may have changed since.
     \\explain says what is in the way of the connections that an earlier result left open.
+    \\simulate says how well signals arrive, with reflections and crosstalk, and draws the worst eyes.
     \\The net classes are read from the .kicad_pro file next to the board.
     \\Refill the zones afterwards: kicad-cli pcb drc --refill-zones --save-board <out>
     \\
 ;
+
+fn simulate(io: Io, arena: std.mem.Allocator, board: *const ar.Board, path: []const u8, svg: ?[]const u8) !u8 {
+    const text = readFile(io, arena, path) catch |e| return fail("cannot read {s}: {t}\n", .{ path, e });
+    var diag: std.zon.parse.Diagnostics = undefined;
+    const config = ar.Sim.Config.parse(arena, try arena.dupeSentinel(u8, text, 0), &diag) catch {
+        diag.log(path);
+        return 1;
+    };
+    if (!ar.Board.hasStackup(board.root)) std.debug.print("the board has no stackup, so impedances are only a guess\n", .{});
+    const r = ar.Sim.run(arena, board, &config) catch |e| return fail("cannot simulate: {t}\n", .{e});
+    std.debug.print("{d} pieces of track and via, {d} pairs of neighbouring pieces, tracks of {d:.0} to {d:.0} ohm\n", .{ r.lines, r.couplings / 2, r.ohm_low, r.ohm_high });
+    if (r.without_plane > 0) std.debug.print("{d:.1} mm of track have no plane next to them\n", .{r.without_plane});
+    for (r.missing) |n| std.debug.print("  not connected from driver to load: {s}\n", .{n});
+    const order = try arena.alloc(usize, r.eyes.len);
+    for (order, 0..) |*o, i| o.* = i;
+    std.mem.sort(usize, order, r, struct {
+        fn f(x: ar.Sim.Result, a: usize, b: usize) bool {
+            return x.eyes[a].margin_v < x.eyes[b].margin_v;
+        }
+    }.f);
+    var bad: usize = 0;
+    var worst: std.ArrayList(ar.Sim.Eye) = .empty;
+    for (config.groups, 0..) |g, gi| {
+        std.debug.print("{s}, {d} Mb/s, needs {d:.0} mV each way over {d:.2} of a bit:\n", .{ g.name, g.mbps, 500 * g.mask_v, g.mask_ui });
+        var n: usize = 0;
+        for (order) |i| if (r.eyes[i].group == gi) {
+            const e = r.eyes[i];
+            const q = r.quiet[i];
+            if (!e.ok) bad += 1;
+            if (n < 6) try worst.append(arena, e);
+            n += 1;
+            std.debug.print("  {s} {s} at {s}: {d:.0} mV ({d:.0} without neighbours), open for {d:.2} of a bit, {d:.2} to {d:.2} V around {d:.3} V\n", .{ if (e.ok) "ok " else "BAD", board.nets[e.net].name, e.part, 1000 * e.margin_v, 1000 * q.margin_v, e.width_ui, e.low, e.high, e.vref });
+        };
+    }
+    std.debug.print("{d} of {d} eyes are too small\n", .{ bad, r.eyes.len });
+    if (svg) |p| {
+        var out: Io.Writer.Allocating = .init(arena);
+        try ar.Sim.draw(&out.writer, board, &config, worst.items);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = out.written() });
+    }
+    return if (bad == 0 and r.missing.len == 0) 0 else 2;
+}
 
 /// Set by Ctrl-C or a request to end the program. A second one ends it at once.
 var asked: std.atomic.Value(bool) = .init(false);
@@ -37,7 +81,7 @@ pub fn main(init: std.process.Init) !u8 {
     } else null;
     const args = list.items;
     if (args.len < 3) return fail(usage, .{});
-    const command = std.meta.stringToEnum(enum { info, strip, route, explain }, args[1]) orelse return fail(usage, .{});
+    const command = std.meta.stringToEnum(enum { info, strip, route, explain, simulate }, args[1]) orelse return fail(usage, .{});
     if (args.len > 5 or (resume_path != null and command != .route)) return fail(usage, .{});
     if (command != .info and args.len < 4) return fail(usage, .{});
     const path = args[2];
@@ -57,6 +101,8 @@ pub fn main(init: std.process.Init) !u8 {
     const pro_text = readFile(io, arena, pro) catch |e| return fail("cannot read {s}: {t}\n", .{ pro, e });
     const rules = ar.Rules.parse(arena, pro_text) catch |e| return fail("cannot use {s}: {t}\n", .{ pro, e });
     var board = ar.Board.load(arena, source, rules) catch |e| return fail("cannot use {s}: {t}\n", .{ path, e });
+
+    if (command == .simulate) return simulate(io, arena, &board, args[3], if (args.len > 4) args[4] else null);
 
     var config: ar.Config = .{};
     if (args.len > 4) {

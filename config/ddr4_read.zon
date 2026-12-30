@@ -1,0 +1,29 @@
+// Example for `ripup simulate`: the FPGA U101 reads from two DDR4-2400 memories, U4 and U5. Each data wire has only one of them.
+// Replace the parts and nets with those of your board, and the values with those of your chips.
+.{
+    .groups = .{
+        .{
+            .name = "data",
+            .nets = .{ "DDR4_DQ?", "DDR4_DQ??", "DDR4_DM_DBI_N*" },
+            .mbps = 2400,
+            .driver = .{ .part = "U?", .ohm = 34, .high = 1.2, .rise_ps = 100, .pf = 1.2 },
+            // On-die termination of 48 ohm to 1.2 V.
+            .loads = .{.{ .part = "U101", .pf = 1.5, .ohm = 48, .v = 1.2 }},
+            // The receiver mask of the memories, for want of a better one. The reference is trained.
+            .mask_v = 0.13,
+            .mask_ui = 0.2,
+        },
+        .{
+            .name = "strobes",
+            .nets = .{"DDR4_DQS_*"},
+            .mbps = 2400,
+            .late_ui = 0.5,
+            .driver = .{ .part = "U?", .ohm = 34, .high = 1.2, .rise_ps = 100, .pf = 1.2 },
+            .loads = .{.{ .part = "U101", .pf = 1.5, .ohm = 48, .v = 1.2 }},
+            .mask_v = 0.13,
+            .mask_ui = 0.2,
+            .toggle = .{"*"},
+            .pairs = .{.{ .p = "DQS_T", .n = "DQS_C" }},
+        },
+    },
+}
