@@ -8,9 +8,9 @@ Ripup is a PCB autorouter for KiCad 10, written in Zig 0.17 with no dependencies
 
 | | Ripup | Freerouting 2.6.0 |
 |---|---|---|
-| Time | **0.9 s** | 22.3 s |
-| CPU time | **3.3 s** | 189 s |
-| Peak memory | **62 MB** | 1,388 MB |
+| Time | **1.0 s** | 22.3 s |
+| CPU time | **3.2 s** | 189 s |
+| Peak memory | **61 MB** | 1,388 MB |
 | Unconnected / rule errors | 0 / 0 | 0 / 0 |
 | Vias | **7** | 14 |
 | Track length | **595 mm** | 707 mm |
@@ -20,13 +20,13 @@ converter tracks were locked and kept:
 
 | | Ripup | Freerouting 2.6.0 |
 |---|---|---|
-| Time | **36 s** | 15 min 3 s |
-| CPU time | **1 min 36 s** | 96 min |
-| Peak memory | **369 MB** | 2,376 MB |
+| Time | **31 s** | 15 min 3 s |
+| CPU time | **1 min 41 s** | 96 min |
+| Peak memory | **377 MB** | 2,376 MB |
 | Unconnected | **0** | 8 |
 | Rule errors | **0** | 2 |
-| Vias | **244** | 280 |
-| Track length | **4,056 mm** | 4,483 mm |
+| Vias | **234** | 280 |
+| Track length | **4,060 mm** | 4,483 mm |
 
 Freerouting was limited to 25 passes here; its log still showed 5 unrouted at the last one. Four of its 8 gaps are pieces
 of the ground pour, which it doesn't model and a few stitching vias would join. The other four are USB PHY pins with only
@@ -262,7 +262,6 @@ The benchmark compares with Freerouting on the same stripped board; KiCad's rule
 ## Not supported yet
 
 - Vias side by side within a pair's run
-- Matching by signal delay: only lengths are compared, without the delay inside chips or the speed on each layer
 - Blind vias, custom rules (`.kicad_dru`)
 - Finishing big, dense boards: on a 170 x 170 mm eight-layer board with 1,244 connections, 20 minutes on 8 threads and
   2.2 GB left 64 connections open
