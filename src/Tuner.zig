@@ -205,6 +205,8 @@ const Unit = struct {
     skew: f64 = 0,
     /// How much of a pair, per net, doesn't run side by side.
     split: f64 = 0,
+    /// How much of a pair ran side by side before anything was changed.
+    beside: f64 = 0,
 
     /// What to bring down: wrong lengths, and as a tie-break pairs that don't stay together.
     fn cost(x: Unit) f64 {
@@ -225,6 +227,15 @@ const Unit = struct {
         for (x.length[0..x.nets.len]) |l| sum += @max(0, @abs(x.target - l) - x.within);
         if (x.nets.len == 1) return sum;
         return sum / 2 + @max(0, @abs(x.length[0] - x.length[1]) - x.skew);
+    }
+    /// Does a pair run side by side for a clearly shorter stretch than at first? Many small
+    /// steps apart must not add up.
+    fn cameApart(x: Unit, r: *Router) bool {
+        return x.nets.len == 2 and x.beside > 0 and besideOf(r, x.nets[0]) < 0.7 * x.beside;
+    }
+    fn besideOf(r: *Router, net: u16) f64 {
+        const n = r.nets[net];
+        return r.netCost(net, n.links.items, n.wires, n.tuned).wire;
     }
     fn ripUp(x: Unit, r: *Router) void {
         for (x.nets) |net| r.ripUpOne(net);
@@ -259,6 +270,7 @@ fn unitsToFit(t: *Tuner) ![]Unit {
             x.aimed = true;
         }
         x.measureSplit(r);
+        if (n.unit.len == 2) x.beside = Unit.besideOf(r, n.unit[0]);
         try out.append(t.a, x);
     }
     return out.items;
@@ -421,8 +433,6 @@ const Saved = struct {
     old: [2]One = undefined,
     apart: f64,
     length: f64 = 0,
-    /// How much of it a pair runs side by side.
-    beside: f64 = 0,
 
     fn of(a: std.mem.Allocator, r: *Router, nets: []const u16) !Saved {
         var out: Saved = .{ .nets = nets, .apart = r.apartOf(nets[0]) };
@@ -431,7 +441,6 @@ const Saved = struct {
             o.* = .{ .links = try Router.copyLinks(a, n.links.items), .wires = try Router.copyWires(a, n.wires), .tuned = n.tuned };
             const c = r.netCost(net, n.links.items, n.wires, n.tuned);
             out.length += c.length;
-            if (nets.len == 2) out.beside = c.wire;
         }
         return out;
     }
@@ -442,12 +451,6 @@ const Saved = struct {
             o.wires = try Router.copyWires(a, o.wires);
         }
         return out;
-    }
-    /// Does a pair run side by side for a clearly shorter stretch than before?
-    fn cameApart(x: Saved, r: *Router) bool {
-        if (x.beside == 0) return false;
-        const n = r.nets[x.nets[0]];
-        return r.netCost(x.nets[0], n.links.items, n.wires, n.tuned).wire < 0.7 * x.beside;
     }
     fn putBack(x: Saved, r: *Router) !void {
         for (x.nets, x.old[0..x.nets.len]) |net, o| {
@@ -562,10 +565,10 @@ fn blockers(t: *Tuner, w: *Router.Worker, random: std.Random, x: Unit, plan: ?Pl
 fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: *Unit, old: Saved, plan: ?Plan) !bool {
     const r = t.r;
     if (!x.aimed) {
-        w.together = old.beside > 0;
+        w.together = x.beside > 0;
         defer w.together = false;
         try t.routeBy(w, x.*, null);
-        if (r.missingIn(x.nets[0]) > 0 or old.cameApart(r)) return false;
+        if (r.missingIn(x.nets[0]) > 0 or x.cameApart(r)) return false;
         for (x.nets) |net| try r.occupyOne(net);
         x.measureSplit(r);
         // It may give way, but not go astray.
@@ -579,7 +582,7 @@ fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: *Unit, old: Saved,
     var best: ?Unit = null;
     var kept: Saved = undefined;
     // Such a way would be turned down for having come apart.
-    w.together = old.beside > 0;
+    w.together = x.beside > 0;
     defer w.together = false;
     // The direct way comes first for a net that was too long, and last for the others.
     const direct_at: usize = if (@max(x.length[0], x.length[1]) > x.target + x.within) 0 else 3;
@@ -589,7 +592,7 @@ fn aimed(t: *Tuner, w: *Router.Worker, random: std.Random, x: *Unit, old: Saved,
         r.quick = how != null;
         defer r.quick = false;
         try t.routeBy(w, x.*, how);
-        if (r.missingIn(x.nets[0]) > 0 or old.cameApart(r)) {
+        if (r.missingIn(x.nets[0]) > 0 or x.cameApart(r)) {
             if (how == null and direct_at == 0) return false;
             continue;
         }
