@@ -260,7 +260,7 @@ ripup simulate board.kicad_pcb config/ddr4_write.zon eyes.svg
 
 This sends bits down all wires of a memory or another parallel bus at once. It reports how far each wire stays from the
 voltage that separates 0 and 1, and draws the worst eyes of each group. The settings name the nets, the part that
-drives them, the parts that receive, and their resistances and capacitances; `Config` in `src/Sim.zig` lists them all.
+drives them, the parts that receive, their resistances and capacitances, and the wires inside the packages; `Config` in `src/Sim.zig` lists them all.
 `config/ddr4_write.zon` and `config/ddr4_read.zon` are examples. The exit code is 2 if an eye is too small or a wire
 is not connected.
 
@@ -268,7 +268,7 @@ It covers reflections, terminations, vias, losses and crosstalk between tracks s
 and compare layouts, not to sign off a board. It leaves out:
 
 - Noise and voltage drop on the supplies, jitter, and the models that chip makers publish (IBIS)
-- Packages and crosstalk between vias or in the ball field
+- Crosstalk between vias, in the ball field and in packages
 - Gaps in planes: a plane counts wherever its zone's outline is
 - Whether wires arrive at the right time relative to each other; see length matching
 

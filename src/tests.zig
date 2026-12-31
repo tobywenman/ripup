@@ -1528,6 +1528,12 @@ test "signals on two tracks" {
     // Without neighbours the other track is silent.
     try testing.expect(r.quiet[1].high < 1e-6 and r.quiet[2].high < 1e-6);
 
+    // The wires in the packages add their time.
+    var packed_config = config;
+    packed_config.packages = &.{ .{ .pad = "A.*", .ps = 40, .ohm = line.ohm }, .{ .pad = "B.1", .ps = 25, .ohm = line.ohm } };
+    r = try ar.Sim.run(a, &board, &packed_config);
+    try testing.expectApproxEqAbs(50 + flight + 65, 0.5 * arrival(r.quiet[0].samples, 0.5), 1);
+
     // Matched at both ends: half the swing.
     groups[0].loads = &.{.{ .part = "B", .ohm = line.ohm }};
     r = try ar.Sim.run(a, &board, &config);

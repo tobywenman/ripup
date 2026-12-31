@@ -27,7 +27,11 @@ pub const Config = struct {
     /// Used where the stackup has no values.
     er: f64 = 4.3,
     loss_tangent: f64 = 0.02,
+    /// Wires inside the packages, from pad to chip. The first one that matches counts. Without one, the chip sits on the pad.
+    packages: []const Package = &.{},
 
+    /// `pad` is a name such as "U1.A5" or "U4.*".
+    pub const Package = struct { pad: []const u8, ps: f64, ohm: f64 };
     pub const Group = struct {
         name: []const u8,
         /// Names may contain `*` and `?`.
@@ -75,6 +79,7 @@ pub const Config = struct {
     }
     pub fn check(c: Config) !void {
         if (c.groups.len == 0 or !(c.step_ps > 0) or c.bits < 32 or !(c.piece_mm > 0) or !(c.reach_mm >= 0) or !(c.via_ohm > 0) or !(c.er >= 1) or !(c.loss_tangent >= 0)) return error.BadConfig;
+        for (c.packages) |p| if (!(p.ps >= 0) or !(p.ohm > 0)) return error.BadConfig;
         for (c.groups) |g| {
             if (g.nets.len == 0 or g.loads.len == 0 or !(g.mbps > 0) or !(g.driver.ohm > 0) or !(g.driver.high > g.driver.low) or !(g.driver.rise_ps > 0) or !(g.driver.pf >= 0)) return error.BadConfig;
             if (!(g.mask_v >= 0 and g.mask_ui >= 0 and g.mask_ui < 1 and g.late_ui >= 0 and g.late_ui < 1)) return error.BadConfig;
@@ -396,8 +401,10 @@ fn addNet(s: *Sim, net: u16, group: usize, name: []const u8) !bool {
 
     // Only what hangs on the driver matters.
     var driver: ?u32 = null;
+    var source: usize = 0;
     for (spots.items) |sp| if (items[sp.item].kind == .pad and Rules.globMatch(g.driver.part, items[sp.item].part)) {
         driver = u.find(sp.node);
+        source = sp.item;
     };
     const start = driver orelse return false;
     const reached = try arena.alloc(bool, u.up.items.len);
@@ -427,7 +434,7 @@ fn addNet(s: *Sim, net: u16, group: usize, name: []const u8) !bool {
             return list[i].?;
         }
     }.f;
-    var loads: std.ArrayList(struct { node: u32, load: Config.Load, part: []const u8 }) = .empty;
+    var loads: std.ArrayList(struct { node: u32, load: Config.Load, item: usize }) = .empty;
     var reads = false;
     var all = true;
     for (spots.items, 0..) |sp, i| {
@@ -445,7 +452,7 @@ fn addNet(s: *Sim, net: u16, group: usize, name: []const u8) !bool {
                 continue;
             }
             reads = reads or l.read;
-            try loads.append(arena, .{ .node = n, .load = l, .part = it.part });
+            try loads.append(arena, .{ .node = n, .load = l, .item = sp.item });
             break;
         };
     }
@@ -462,11 +469,11 @@ fn addNet(s: *Sim, net: u16, group: usize, name: []const u8) !bool {
         break;
     };
     try s.wires.append(arena, .{ .net = net, .group = group, .toggle = any(g.toggle, name), .inverse = inverse, .seed = seed });
-    try s.ties.append(arena, .{ .node = id(s, ids, start), .ohm = g.driver.ohm, .pf = g.driver.pf, .v = 0, .source = wire });
+    try s.ties.append(arena, .{ .node = try s.inPackage(items[source], wire, id(s, ids, start)), .ohm = g.driver.ohm, .pf = g.driver.pf, .v = 0, .source = wire });
     for (loads.items) |l| {
-        const node = id(s, ids, l.node);
+        const node = try s.inPackage(items[l.item], wire, id(s, ids, l.node));
         try s.ties.append(arena, .{ .node = node, .ohm = l.load.ohm orelse std.math.inf(f64), .pf = l.load.pf, .v = l.load.v });
-        if (l.load.read) try s.readers.append(arena, .{ .node = node, .net = net, .group = group, .part = l.part });
+        if (l.load.read) try s.readers.append(arena, .{ .node = node, .net = net, .group = group, .part = items[l.item].part });
     }
     for (timed.items) |t| {
         const a = u.find(t.r.a);
@@ -486,6 +493,20 @@ fn addNet(s: *Sim, net: u16, group: usize, name: []const u8) !bool {
         try s.segments.append(arena, seg);
     }
     return all;
+}
+
+/// The node of the chip behind a pad.
+fn inPackage(s: *Sim, pad: Board.Item, wire: u32, ball: u32) !u32 {
+    const name = try std.mem.concat(s.arena, u8, &.{ pad.part, ".", pad.pin });
+    const p = for (s.config.packages) |p| {
+        if (Rules.globMatch(p.pad, name)) break p;
+    } else return ball;
+    const steps: u32 = @intFromFloat(@round(p.ps / s.config.step_ps));
+    if (steps == 0) return ball;
+    const chip = s.nodes;
+    s.nodes += 1;
+    try s.segments.append(s.arena, .{ .net = wire, .a = ball, .b = chip, .ohm = p.ohm, .siemens = 1 / p.ohm, .steps = steps, .gain = 1 });
+    return chip;
 }
 
 fn along(a: Point, b: Point, p: Point) f64 {
