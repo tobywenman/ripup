@@ -78,6 +78,22 @@ pub const Movable = struct {
     near_mm: f64 = 2,
 };
 
+/// A net with planes or copper areas, mostly ground, that gets extra vias.
+pub const Stitch = struct {
+    net: []const u8,
+    /// Each surface-mount pad gets a via no further than this from its edge, unless there is one.
+    /// Measured to the middle of the via. `null` leaves pads as they are.
+    pad_mm: ?f64 = 1,
+    /// Each via of another net gets one no further than this, from middle to middle. `null` for none.
+    via_mm: ?f64 = 1.5,
+    /// Size of the vias. That of the net class if not given. Where it doesn't fit, they get the
+    /// smallest the board rules permit.
+    size_mm: ?f64 = null,
+    drill_mm: ?f64 = null,
+    /// Put the vias at the pads before routing, while there is room. The others come last.
+    before: bool = true,
+};
+
 /// Spacing of the routing grid.
 grid_mm: f64 = 0.1,
 /// Cost of one via.
@@ -95,6 +111,8 @@ small_vias: bool = true,
 /// solder would run down the hole, and the joint would lack it. `null` allows vias in pads, for
 /// boards whose vias get filled and capped.
 via_pad_gap_mm: ?f64 = 0,
+/// Nets to join to their planes with more vias than it takes to connect them.
+stitch: []const Stitch = &.{},
 /// Cost of the narrowest tracks and small vias, relative to normal ones.
 neck_cost: f32 = 4,
 /// Overrides per layer. Others cost 1; "power" layers carry no tracks unless listed here.
@@ -182,6 +200,10 @@ pub fn check(c: Config) !void {
     const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.history_cost >= 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.pair_apart_mm >= 0 and c.bump_mm > 0 and c.batch >= 1 and c.detour_mm >= 0 and c.fit_share >= 0 and c.fit_share <= 1;
     if (!positive or c.attempts == 0 or c.max_rounds == 0) return error.BadConfig;
     if (c.via_pad_gap_mm) |v| if (!(v >= 0 and v < std.math.inf(f64))) return error.BadConfig;
+    for (c.stitch) |x| {
+        for ([_]?f64{ x.pad_mm, x.via_mm, x.size_mm, x.drill_mm }) |v| if (v) |mm| if (!(mm > 0 and mm <= 10)) return error.BadConfig;
+        if (x.size_mm != null and x.drill_mm != null and x.size_mm.? <= x.drill_mm.?) return error.BadConfig;
+    }
     for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
     for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;
     for (c.match) |m| if (!(m.within_mm >= 0) or (m.from.len == 0) != (m.to.len == 0) or (m.length_mm != null and (m.longer_mm != null or !(m.length_mm.? > 0)))) return error.BadConfig;

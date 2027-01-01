@@ -67,6 +67,16 @@ pub fn write(w: *Writer, s: *const Space, links: []const []const Router.Link, wi
     try w.writeAll(b.source[end..]);
 }
 
+/// Copies the board and adds tracks and vias at the end.
+pub fn append(w: *Writer, b: *const Board, items: []const Board.Item) !void {
+    const end = b.root.end - 1;
+    var ids: std.Random.DefaultPrng = .init(std.hash.Wyhash.hash(1, b.source));
+    try w.writeAll(std.mem.trimEnd(u8, b.source[0..end], " \t\r\n"));
+    try w.writeByte('\n');
+    for (items) |x| try item(w, b, x, ids.random());
+    try w.writeAll(b.source[end..]);
+}
+
 /// Writes one track or via.
 pub fn item(w: *Writer, b: *const Board, x: Board.Item, random: std.Random) !void {
     const shape = x.shapes[0];

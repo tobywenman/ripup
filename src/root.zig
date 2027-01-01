@@ -16,6 +16,7 @@ pub const Explain = @import("Explain.zig");
 pub const Untangle = @import("Untangle.zig");
 pub const Line = @import("Line.zig");
 pub const Sim = @import("Sim.zig");
+pub const Stitch = @import("Stitch.zig");
 pub const output = @import("output.zig");
 
 test {

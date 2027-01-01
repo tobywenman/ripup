@@ -85,7 +85,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (args.len > 5 or (resume_path != null and command != .route)) return fail(usage, .{});
     if (command != .info and args.len < 4) return fail(usage, .{});
     const path = args[2];
-    const source = readFile(io, arena, path) catch |e| return fail("cannot read {s}: {t}\n", .{ path, e });
+    var source: []const u8 = readFile(io, arena, path) catch |e| return fail("cannot read {s}: {t}\n", .{ path, e });
 
     if (command == .strip) {
         const root = ar.sexpr.parse(arena, source) catch |e| return fail("cannot parse {s}: {t}\n", .{ path, e });
@@ -133,6 +133,12 @@ pub fn main(init: std.process.Init) !u8 {
     if (config.match.len > 0 and command == .route and !ar.Board.hasStackup(board.root))
         std.debug.print("the board has no stackup, so vias are measured as if all layers were evenly spaced\n", .{});
     const began = Io.Clock.awake.now(io);
+    if (command == .route and config.stitch.len > 0) {
+        const x = ar.Stitch.run(arena, source, rules, &config, .before) catch |e| return fail("cannot stitch: {t}\n", .{e});
+        std.debug.print("{d} vias placed at pads before routing\n", .{x.at_pads});
+        source = x.source;
+        board = ar.Board.load(arena, source, rules) catch |e| return fail("cannot use {s}: {t}\n", .{ path, e });
+    }
     var space = ar.Space.init(arena, &board, &config, null) catch |e| return fail("cannot set up the grid: {t}\n", .{e});
     var connections: usize = 0;
     for (space.terminals, space.skip) |t, skip| if (!skip) {
@@ -186,7 +192,14 @@ pub fn main(init: std.process.Init) !u8 {
 
     var out: Io.Writer.Allocating = .init(arena);
     try ar.output.write(&out.writer, &space, best.links, best.wires, best.tuned);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = out.written() });
+    var written: []const u8 = out.written();
+    if (config.stitch.len > 0) {
+        const x = try ar.Stitch.run(arena, written, rules, &config, .after);
+        written = x.source;
+        std.debug.print("{d} more vias placed at pads and {d} beside other nets' vias, {d} of which still have none\n", .{ x.at_pads, x.at_vias, x.alone });
+        for (x.left) |p| std.debug.print("  no room for a via: {s}.{s}\n", .{ p.part, p.pin });
+    }
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = args[3], .data = written });
     std.debug.print("{d} connections missing, {d} vias, {d:.1} mm of track, {d} rounds, {d} ms\n", .{
         best.missing, best.vias, best.length_mm, best.rounds, began.untilNow(io, .awake).toMilliseconds(),
     });
@@ -210,7 +223,7 @@ pub fn main(init: std.process.Init) !u8 {
         const p = space.point(node);
         std.debug.print("  not connected: {s} at {d:.2}, {d:.2} on {s}\n", .{ net.name, p.x, p.y, board.layers[node / space.area].name });
     };
-    if (best.missing > 0) _ = try explain(arena, final_source, out.written(), rules, &config, space.shift);
+    if (best.missing > 0) _ = try explain(arena, final_source, written, rules, &config, space.shift);
     return if (best.missing == 0) 0 else 2;
 }
 

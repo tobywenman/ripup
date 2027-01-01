@@ -66,6 +66,7 @@ Exit codes: 0 all connected, 1 error, 2 some connections missing.
 | `src/Resume.zig` | Checks which tracks of an earlier result still fit |
 | `src/Nearby.zig` | Exact distances between tracks that are not on the grid |
 | `src/Tuner.zig` | Makes tracks longer to match lengths |
+| `src/Stitch.zig` | Joins pads to planes with vias, and puts some beside other nets' vias |
 | `src/pair.zig` | Splits the path of a differential pair into two tracks |
 | `src/output.zig` | Writes the result |
 | `src/Line.zig` | Impedance and crosstalk of tracks, from their cross-section |
@@ -190,6 +191,21 @@ lack it. KiCad's rule check doesn't report such vias.
   are always routed anew.
 - Vias in the board itself stay, such as locked ones. The output says how many are in pads, and `ripup info` lists them.
   To clear out a routed board: `ripup strip routed.kicad_pcb stripped.kicad_pcb`, then route that.
+
+### Ground vias
+
+```zig
+.stitch = .{ .{ .net = "GND", .pad_mm = 1, .via_mm = 1.5, .size_mm = 0.5, .drill_mm = 0.3 } },
+```
+
+A copper area connects a pad as soon as it reaches it, even if the next via to the ground plane is far away. KiCad finds
+nothing wrong with that, but capacitors then do little, and signals that change layers have no way back close by. **Without
+this setting, no such vias are made, and `ripup strip` takes out those a board had.** So use it on boards with a ground plane.
+
+- `pad_mm`: every surface-mount pad of the net gets a via, joined by a track, up to this far from its edge.
+- `via_mm`: every via of another net gets one this close. `null` turns off either.
+- The vias at pads are placed before routing. If that leaves connections open, try `.before = false`.
+- Pads without room for a via are listed at the end. These connect through the copper area or a track only.
 
 ### Nets on certain layers
 

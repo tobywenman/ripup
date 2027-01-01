@@ -598,6 +598,79 @@ test "vias keep away from surface pads, also in an earlier result" {
     try testing.expectEqual(0, viaPadGap(kept.done));
 }
 
+test "pads and other nets' vias get ground vias close by" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Net C is the ground. The wall sends A and B to the back.
+    const extra = "(zone (layers \"F.Cu\") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 20 0) (xy 22 0) (xy 22 30) (xy 20 30))))" ++
+        "(zone (net \"C\") (layers \"F.Cu\" \"B.Cu\") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.3)) (polygon (pts (xy 1 1) (xy 59 1) (xy 59 29) (xy 1 29))))";
+    const source = try threeNets(a, .{ "0 0", "0 3", "0 6" }, .{ "A", "B", "C" }, extra);
+    const rules = (try loadBoard(a, source)).rules;
+    for ([_]bool{ true, false }) |before| {
+        const config: ar.Config = .{ .via_pad_gap_mm = 0.1, .stitch = &.{.{ .net = "C", .before = before }} };
+        const first = try ar.Stitch.run(a, source, rules, &config, .before);
+        try testing.expectEqual(@as(usize, if (before) 2 else 0), first.at_pads);
+        const b = try loadBoard(a, first.source);
+        var s = try ar.Space.init(a, &b, &config, null);
+        defer s.deinit();
+        const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+        defer r.deinit();
+        const result = try r.run();
+        try testing.expectEqual(0, result.missing);
+        var out: std.Io.Writer.Allocating = .init(a);
+        try ar.output.write(&out.writer, &s, result.links, result.wires, result.tuned);
+        const last = try ar.Stitch.run(a, out.written(), rules, &config, .after);
+        try testing.expectEqual(0, last.left.len);
+        try testing.expectEqual(0, last.alone);
+        try testing.expect(last.at_vias > 0);
+        const done = try loadBoard(a, last.source);
+        try expectClearances(done);
+        try testing.expect(viaPadGap(done) > 0.1 - 1e-4);
+        for (done.items) |x| {
+            const ground = std.mem.eql(u8, done.nets[x.net].name, "C");
+            if (x.kind == .track or (x.kind == .pad) != ground) continue;
+            var near = std.math.inf(f64);
+            for (done.items) |v| if (v.kind == .via and v.net != x.net and !ground) {
+                if (std.mem.eql(u8, done.nets[v.net].name, "C")) near = @min(near, v.shapes[0].pts[0].sub(x.shapes[0].pts[0]).len());
+            } else if (v.kind == .via and v.net == x.net and ground) {
+                near = @min(near, x.shapes[0].distance(v.shapes[0].pts[0]).d);
+            };
+            try testing.expect(near <= if (ground) @as(f64, 1) else 1.5);
+        }
+        // There is nothing left to do.
+        const again = try ar.Stitch.run(a, last.source, rules, &config, .after);
+        try testing.expectEqual(0, again.at_pads + again.at_vias);
+    }
+}
+
+test "a ground via doesn't shut in the pad next to it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Pad 1 can only leave to the right, past the place where pad 2 would like its via.
+    const source =
+        \\(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        \\  (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+        \\  (footprint "a" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
+        \\    (pad "1" smd rect (at 0 0) (size 0.9 0.25) (layers "F.Cu") (net "A")) (pad "2" smd rect (at 0 0.5) (size 0.9 0.25) (layers "F.Cu") (net "GND")))
+        \\  (footprint "b" (layer "F.Cu") (at 20 10) (property "Reference" "U2") (pad "1" smd rect (at 0 0) (size 0.9 0.25) (layers "F.Cu") (net "A")))
+        \\  (zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 9 8) (xy 14 8) (xy 14 9.8) (xy 9 9.8))))
+        \\  (zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 8 8) (xy 9.5 8) (xy 9.5 13) (xy 8 13))))
+        \\  (zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 9 11.2) (xy 14 11.2) (xy 14 13) (xy 9 13))))
+        \\  (zone (net "GND") (layers "B.Cu") (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill yes (thermal_gap 0.25) (thermal_bridge_width 0.3)) (polygon (pts (xy 1 1) (xy 29 1) (xy 29 19) (xy 1 19)))))
+    ;
+    const rules = (try loadBoard(a, source)).rules;
+    const config: ar.Config = .{ .stitch = &.{.{ .net = "GND", .size_mm = 0.5, .drill_mm = 0.3 }} };
+    const first = try ar.Stitch.run(a, source, rules, &config, .before);
+    const b = try loadBoard(a, first.source);
+    var s = try ar.Space.init(a, &b, &config, null);
+    defer s.deinit();
+    const r: *ar.Router = try .init(testing.allocator, a, &s, 0, 1);
+    defer r.deinit();
+    try testing.expectEqual(0, (try r.run()).missing);
+}
+
 test "resuming never ends with more missing than it started with" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

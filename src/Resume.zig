@@ -123,7 +123,7 @@ fn isThere(items: []const Board.Item, x: Stroke) bool {
     return false;
 }
 
-const Check = struct {
+pub const Check = struct {
     s: *const Space,
     boxes: []geom.Box,
     /// Which items each strip of the board has, from left to right. Wide ones are in several.
@@ -132,7 +132,7 @@ const Check = struct {
 
     const strip_mm = 1;
 
-    fn init(arena: std.mem.Allocator, s: *const Space) !Check {
+    pub fn init(arena: std.mem.Allocator, s: *const Space) !Check {
         const items = s.board.items;
         var c: Check = .{ .s = s, .boxes = try arena.alloc(geom.Box, items.len), .strips = &.{}, .left = std.math.inf(f64) };
         var right = -std.math.inf(f64);
@@ -154,7 +154,7 @@ const Check = struct {
 
     /// Does it keep to the rules, as far as the board itself goes? The same rules as when the
     /// grid is set up, but exact.
-    fn fits(c: Check, net: u16, x: Stroke) bool {
+    pub fn fits(c: Check, net: u16, x: Stroke) bool {
         const s = c.s;
         const b = s.board;
         const rules = b.rules;
