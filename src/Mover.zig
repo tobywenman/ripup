@@ -234,8 +234,10 @@ fn clear(m: Mover, x: Board.Item, by: Point, y: Board.Item) bool {
         }
         if (y.hole) |g| {
             if (other) for (x.shapes) |xs| if (apart(xs, by, g.shape) < rules.hole_clearance) return false;
-            // A via in a surface pad would let solder run down the hole.
-            if (y.kind == .via and x.kind == .pad and x.hole == null) for (x.shapes) |xs| if (apart(xs, by, g.shape) <= 0) return false;
+        }
+        if (m.config.via_pad_gap_mm) |gap| {
+            // The part may also bring along a via of its own.
+            if ((y.kind == .via and x.isSurfacePad()) or (x.kind == .via and y.isSurfacePad())) for (x.shapes) |xs| for (y.shapes) |ys| if (apart(xs, by, ys) < gap) return false;
         }
     }
     return true;

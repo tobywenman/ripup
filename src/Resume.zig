@@ -189,6 +189,9 @@ const Check = struct {
                 const need = s.reachFrom(kind, 0, @max(item.clearance, b.classOf(item.net).clearance), 0);
                 for (item.shapes) |shape| if (shape.gap(x.pts) < need - 1e-5) return false;
             }
+            if (x.layer == null and item.isSurfacePad()) if (s.config.via_pad_gap_mm) |gap| {
+                for (item.shapes) |shape| if (shape.gap(x.pts) < x.half + gap - 1e-5) return false;
+            };
             if (item.hole) |hole| {
                 const d = hole.shape.gap(x.pts);
                 if ((item.net != net or !hole.plated) and d < x.half + rules.hole_clearance - 1e-5) return false;

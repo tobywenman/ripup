@@ -175,6 +175,22 @@ If connections are still missing at the end, Ripup tries small moves of these pa
 - `classes` keeps tracks from being narrowed further than this from the net's own pads. 0 means nowhere. A low limit can
   leave pads deep under a ball grid unconnected.
 
+### Vias and pads
+
+```zig
+.via_pad_gap_mm = 0.1,
+```
+
+New vias never touch surface-mount pads, not even those of their own net: solder would run down the hole and the joint would
+lack it. KiCad's rule check doesn't report such vias.
+
+- `via_pad_gap_mm` keeps them further away, from copper to copper, so that there is solder mask in between. The default is 0.
+- `null` allows vias in pads. Use it only if the vias get filled and capped, which most makers charge for.
+- With `--resume`, vias of the earlier result that are too close go, and their nets are finished anew. Nets with a copper area
+  are always routed anew.
+- Vias in the board itself stay, such as locked ones. The output says how many are in pads, and `ripup info` lists them.
+  To clear out a routed board: `ripup strip routed.kicad_pcb stripped.kicad_pcb`, then route that.
+
 ### Nets on certain layers
 
 ```zig

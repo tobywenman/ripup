@@ -688,8 +688,7 @@ fn markCopper(s: Space) void {
             const clearance = @max(item.clearance, s.board.classOf(item.net).clearance);
             for (item.shapes) |shape| {
                 s.claim(k, item.layers, shape, s.reachFrom(kind, 0, clearance, 0), item.net);
-                // A via in a surface pad would let solder run down the hole.
-                if (kind.what == .via and item.kind == .pad and item.hole == null) s.claim(k, item.layers, shape, kind.r, blocked);
+                if (kind.what == .via and item.isSurfacePad()) if (s.config.via_pad_gap_mm) |gap| s.claim(k, item.layers, shape, kind.r + gap, blocked);
             }
             if (item.hole) |hole| {
                 s.claim(k, s.allLayers(), hole.shape, kind.r + rules.hole_clearance, if (hole.plated) item.net else blocked);
@@ -705,6 +704,20 @@ fn markCopper(s: Space) void {
             if (applies) s.claim(k, z.layers, .{ .pts = z.outline }, kind.r, blocked);
         }
     }
+}
+
+/// Vias that the board has already, and that are too close to a surface pad. They stay where they are.
+pub fn viasInPads(arena: std.mem.Allocator, board: *const Board, config: *const Config) ![]const Board.Item {
+    const gap = config.via_pad_gap_mm orelse return &.{};
+    var out: std.ArrayList(Board.Item) = .empty;
+    next: for (board.items) |v| if (v.kind == .via) {
+        const middle = v.shapes[0].pts[0];
+        for (board.items) |pad| if (pad.isSurfacePad()) for (pad.shapes) |shape| if (shape.gap(.{ middle, middle }) < v.shapes[0].r + gap - 1e-5) {
+            try out.append(arena, v);
+            continue :next;
+        };
+    };
+    return out.items;
 }
 
 fn markPour(s: Space, arena: std.mem.Allocator, pour: Pour) ![]Spoke {

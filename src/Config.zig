@@ -91,6 +91,10 @@ neck_mm: f64 = 0,
 mid_cost: f32 = 2,
 /// Allow the smallest via the board rules permit where the net class's own does not fit.
 small_vias: bool = true,
+/// Vias keep at least this far from surface-mount pads, edge to edge, also from pads of their own net:
+/// solder would run down the hole, and the joint would lack it. `null` allows vias in pads, for
+/// boards whose vias get filled and capped.
+via_pad_gap_mm: ?f64 = 0,
 /// Cost of the narrowest tracks and small vias, relative to normal ones.
 neck_cost: f32 = 4,
 /// Overrides per layer. Others cost 1; "power" layers carry no tracks unless listed here.
@@ -177,6 +181,7 @@ pub fn timed(c: Config) bool {
 pub fn check(c: Config) !void {
     const positive = c.grid_mm > 0 and c.via_cost >= 0 and c.clash_cost > 0 and c.history_cost >= 0 and c.clash_growth >= 1 and c.bend_cost >= 0 and c.neck_mm >= 0 and c.mid_cost >= 1 and c.neck_cost >= c.mid_cost and c.time_limit_s >= 0 and c.pair_fan_mm > 0 and c.pair_split_cost >= 1 and c.pair_skew_mm >= 0 and c.pair_apart_mm >= 0 and c.bump_mm > 0 and c.batch >= 1 and c.detour_mm >= 0 and c.fit_share >= 0 and c.fit_share <= 1;
     if (!positive or c.attempts == 0 or c.max_rounds == 0) return error.BadConfig;
+    if (c.via_pad_gap_mm) |v| if (!(v >= 0 and v < std.math.inf(f64))) return error.BadConfig;
     for (c.classes) |l| if (!(l.narrow_within_mm >= 0)) return error.BadConfig;
     for (c.pairs) |p| if (p.p.len == 0 or p.n.len == 0) return error.BadConfig;
     for (c.match) |m| if (!(m.within_mm >= 0) or (m.from.len == 0) != (m.to.len == 0) or (m.length_mm != null and (m.longer_mm != null or !(m.length_mm.? > 0)))) return error.BadConfig;

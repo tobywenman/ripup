@@ -141,7 +141,10 @@ pub fn main(init: std.process.Init) !u8 {
     std.debug.print("{d} nets, {d} pads and tracks, {d} connections to make, {d} x {d} grid on {d} layers\n", .{
         board.nets.len - 1, board.items.len, connections, space.w, space.h, board.layers.len,
     });
+    const in_pads = try ar.Space.viasInPads(arena, &board, &config);
+    if (in_pads.len > 0) std.debug.print("{d} vias of the board itself are in or too near surface-mount pads, and stay there\n", .{in_pads.len});
     if (command == .info) {
+        for (in_pads) |v| std.debug.print("  via at {d:.2}, {d:.2}: {s}\n", .{ v.shapes[0].pts[0].x, v.shapes[0].pts[0].y, board.nets[v.net].name });
         for (rules.classes) |c| std.debug.print("  class {s}: track {d}, clearance {d}, via {d}/{d}\n", .{ c.name, c.track, c.clearance, c.via, c.drill });
         for (space.terminals, 0..) |terms, net| if (terms.len > 1 and !space.skip[net]) for (terms) |t| if (!space.reachable(@intCast(net), t)) {
             const p = space.point(t.nodes[0]);

@@ -556,6 +556,48 @@ test "resuming only changes what the board's changes ask for" {
     }
 }
 
+/// The smallest gap between a via and a surface pad, or 0 if they touch.
+fn viaPadGap(b: ar.Board) f64 {
+    var best = std.math.inf(f64);
+    for (b.items) |v| if (v.kind == .via) for (b.items) |pad| if (pad.isSurfacePad()) for (pad.shapes) |shape| {
+        best = @min(best, @max(0, shape.distance(v.shapes[0].pts[0]).d - v.shapes[0].r));
+    };
+    return best;
+}
+
+test "vias keep away from surface pads, also in an earlier result" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // All have to go to the back to get past a wall on the front.
+    const front = "(zone (layers \"F.Cu\") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed)) (polygon (pts (xy 20 0) (xy 22 0) (xy 22 30) (xy 20 30))))";
+    const places: [3][]const u8 = .{ "0 0", "0 3", "0 6" };
+    const names: [3][]const u8 = .{ "A", "B", "C" };
+    const b = try loadBoard(a, try threeNets(a, places, names, front));
+    for ([_]f64{ 0, 0.1, 0.35 }) |gap| {
+        const config: ar.Config = .{ .via_pad_gap_mm = gap };
+        const x = try resumeFrom(a, &b, null, &config);
+        try testing.expectEqual(0, x.result.missing);
+        try testing.expect(x.result.vias >= 6);
+        try testing.expect(viaPadGap(x.done) > gap - 1e-4);
+    }
+    // Net A of the earlier result has a via in its pad.
+    const in_pad = "(via (at 10 10) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"A\")) (segment (start 10 10) (end 38 10) (width 0.25) (layer \"B.Cu\") (net \"A\"))" ++
+        "(via (at 38 10) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"A\")) (segment (start 38 10) (end 40 10) (width 0.25) (layer \"F.Cu\") (net \"A\"))";
+    const old = try loadBoard(a, try threeNets(a, places, names, try std.mem.concat(a, u8, &.{ front, in_pad })));
+    const never: ar.Config = .{};
+    const always: ar.Config = .{ .via_pad_gap_mm = null };
+    try testing.expectEqual(1, (try ar.Space.viasInPads(a, &old, &never)).len);
+    try testing.expectEqual(0, (try ar.Space.viasInPads(a, &old, &always)).len);
+    const cleared = try resumeFrom(a, &b, &old, &never);
+    try testing.expectEqual(1, cleared.from.?.count(.dropped));
+    try testing.expectEqual(0, cleared.result.missing);
+    try testing.expect(viaPadGap(cleared.done) > 0);
+    const kept = try resumeFrom(a, &b, &old, &always);
+    try testing.expectEqual(1, kept.from.?.count(.kept));
+    try testing.expectEqual(0, viaPadGap(kept.done));
+}
+
 test "resuming never ends with more missing than it started with" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

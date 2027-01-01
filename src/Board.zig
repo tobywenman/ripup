@@ -59,6 +59,10 @@ pub const Item = struct {
         if (a.hole) |h| b = b.with(h.shape.box());
         return b;
     }
+    /// Solder on these would run down the hole of a via.
+    pub fn isSurfacePad(i: Item) bool {
+        return i.kind == .pad and i.hole == null;
+    }
     /// Joined, as KiCad sees it: an end of a track or via lies on the other piece. It is not
     /// enough that their edges touch.
     pub fn joins(a: Item, b: Item) bool {
